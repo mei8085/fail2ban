@@ -346,3 +346,17 @@ srv sshd[14738]: fatal: Unable to negotiate with 192.0.2.5 port 55555: no matchi
 
 # failJSON: { "match": true , "host": "192.0.2.6", "desc": "Disconnected during preauth phase (in extra/aggressive mode)" }
 srv sshd[19320]: Disconnected from authenticating user root 192.0.2.6 port 33553 [preauth]
+
+# CVE-2026-109786: user-controlled text must never be read as the source host.
+# failJSON: { "match": false, "desc": "injection: PAM auth failure with no real source (bare port)" }
+srv sshd[8201]: error: PAM: Authentication failure for 198.51.100.99 port 55560
+# failJSON: { "match": false, "desc": "injection: Invalid user without a real source" }
+srv sshd[8202]: Invalid user 198.51.100.99 port 55557
+# failJSON: { "match": false, "desc": "injection: ROOT LOGIN REFUSED with a word instead of an address" }
+srv sshd[8203]: ROOT LOGIN REFUSED FROM attacker
+# control: a real source after "from" still matches (DNS name and literal IP):
+# failJSON: { "match": true , "host": "example.com", "desc": "control: DNS name after from still matches" }
+srv sshd[8204]: error: PAM: Authentication failure for stefanor from example.com
+# failJSON: { "match": true , "host": "198.51.100.50", "desc": "control: literal IP after from still matches" }
+srv sshd[8205]: Invalid user admin from 198.51.100.50 port 55562
+

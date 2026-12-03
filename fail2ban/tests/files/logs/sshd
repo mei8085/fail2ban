@@ -146,6 +146,26 @@ Nov 11 08:04:52 redbamboo sshd[2737]: Failed password for invalid user test from
 # failJSON: { "time": "2004-11-11T08:04:52", "match": true , "host": "127.0.0.1", "desc": "More complex injecting on auth-info ssh test@localhost, auth-info: ' from 10.10.1.2 port 55555 ssh2'" }
 Nov 11 08:04:52 redbamboo sshd[2737]: Failed password for invalid user test from 127.0.0.1 port 58946 ssh2: from 10.10.1.2 port 55555 ssh2
 
+# CVE-2026-109786: user-controlled text (IP-looking user name / port) must never be
+# read as the source host when no real address follows the "from" keyword.
+# failJSON: { "match": false, "desc": "injection: IP-looking user name, no real source (auth failure)" }
+Nov 12 09:00:01 host sshd[7101]: Authentication failure for 198.51.100.99 port 55560
+# failJSON: { "match": false, "desc": "injection: user name + bare port, no real source (invalid user)" }
+Nov 12 09:00:02 host sshd[7102]: Invalid user 198.51.100.99 port 55557
+# failJSON: { "match": false, "desc": "injection: 'from' followed by a word instead of an address" }
+Nov 12 09:00:03 host sshd[7103]: Failed password for invalid user 198.51.100.99 from port 55556 ssh2
+# failJSON: { "match": false, "desc": "injection: max attempts line without a real source address" }
+Nov 12 09:00:04 host sshd[7104]: maximum authentication attempts exceeded for invalid user 198.51.100.99 port 55559 ssh2 [preauth]
+# failJSON: { "match": false, "desc": "injection: AllowUsers line without a real source address" }
+Nov 12 09:00:05 host sshd[7105]: User 198.51.100.99 port 55561 not allowed because not listed in AllowUsers
+# failJSON: { "match": false, "desc": "injection: ROOT LOGIN REFUSED with a word instead of an address" }
+Nov 12 09:00:06 host sshd[7106]: ROOT LOGIN REFUSED FROM attacker
+# control: the same messages with a real address after "from" still match:
+# failJSON: { "time": "2004-11-12T09:00:07", "match": true , "host": "198.51.100.50", "desc": "control: real source still banned (invalid user)" }
+Nov 12 09:00:07 host sshd[7107]: Invalid user admin from 198.51.100.50 port 55562
+# failJSON: { "time": "2004-11-12T09:00:08", "match": true , "host": "198.51.100.51", "desc": "control: real source still banned (auth failure)" }
+Nov 12 09:00:08 host sshd[7108]: Authentication failure for admin from 198.51.100.51 port 55563
+
 # Failure on connect of invalid user with public keys:
 # failJSON: { "time": "2005-07-05T18:22:44", "match": true , "host": "127.0.0.1", "desc": "Failed publickey for ..." }
 Jul 05 18:22:44 mercury sshd[4669]: Failed publickey for invalid user graysky from 127.0.0.1 port 37954 ssh2: RSA SHA256:v3dpapGleDaUKf$4V1vKyR9ZyUgjaJAmoCTcb2PLljI
@@ -408,6 +428,27 @@ Nov 26 13:03:39 srv sshd[14738]: fatal: Unable to negotiate with 192.0.2.5 port 
 
 # failJSON: { "time": "2004-11-26T16:47:51", "match": true , "host": "192.0.2.6", "desc": "Disconnected during preauth phase (in extra/aggressive mode)" }
 Nov 26 16:47:51 srv sshd[19320]: Disconnected from authenticating user root 192.0.2.6 port 33553 [preauth]
+
+# CVE-2026-109786: disconnect/failure messages must take the source from the real
+# peer address only, never from an IP-looking user name or a bare port token.
+# filterOptions: [{"test.condition":"name=='sshd'", "mode": "ddos"}, {"test.condition":"name=='sshd'", "mode": "extra"}, {"test.condition":"name=='sshd'", "mode": "aggressive"}]
+# failJSON: { "match": false, "desc": "injection: Disconnected with IP-looking user and no real peer (extra/aggressive mdre-extra-other)" }
+Nov 27 10:00:01 srv sshd[8101]: Disconnected from invalid user 198.51.100.99 port 100 [preauth]
+# failJSON: { "match": false, "desc": "injection: Disconnected, hostname-looking user, no real peer" }
+Nov 27 10:00:02 srv sshd[8102]: Disconnected from invalid user attacker.example port 2222 [preauth]
+# control: a genuine peer address (here an IPv6 host) is still recognised:
+# failJSON: { "time": "2004-11-27T10:00:04", "match": true , "host": "2001:db8::1", "desc": "control: real IPv6 peer on disconnect" }
+Nov 27 10:00:04 srv sshd[8104]: Disconnected from invalid user 2001:db8::dead 2001:db8::1 port 100 [preauth]
+# control: real IPv4 peer with IP-looking user name still resolves to the peer, not the user name:
+# failJSON: { "time": "2004-11-27T10:00:05", "match": true , "host": "198.51.100.7", "user": "203.0.113.66", "desc": "control: peer IP wins over IP-looking user name" }
+Nov 27 10:00:05 srv sshd[8105]: Disconnected from invalid user 203.0.113.66 198.51.100.7 port 46040 [preauth]
+
+# "Connection closed" disconnect forms are a ddos/aggressive failure vector only:
+# filterOptions: [{"test.condition":"name=='sshd'", "mode": "ddos"}, {"test.condition":"name=='sshd'", "mode": "aggressive"}]
+# failJSON: { "match": false, "desc": "injection: Connection closed with IP-looking user name and no real peer" }
+Nov 27 10:01:01 srv sshd[8106]: Connection closed by invalid user 198.51.100.99 port 100 [preauth]
+# failJSON: { "time": "2004-11-27T10:01:02", "match": true , "host": "198.51.100.8", "user": "203.0.113.66", "desc": "control: real peer IP wins over IP-looking user name (ddos)" }
+Nov 27 10:01:02 srv sshd[8107]: Connection closed by invalid user 203.0.113.66 198.51.100.8 port 46040 [preauth]
 
 # filterOptions: {"test.condition":"name=='sshd'", "logtype": "rfc5424"}
 
