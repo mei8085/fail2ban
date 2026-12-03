@@ -29,6 +29,8 @@ import os
 import re
 import sys
 import time
+from collections import OrderedDict
+from threading import Lock
 
 from .actions import Actions
 from .failmanager import FailManagerEmpty, FailManager
@@ -45,6 +47,130 @@ from ..helpers import getLogger, PREFER_ENC
 
 # Gets the instance of the logger.
 logSys = getLogger(__name__)
+
+
+class FailureIdCache(object):
+	"""Cache holding the per-connection state of multi-line filters.
+
+	It maps a multi-line failure identifier (e. g. the sshd connection id) to
+	the not yet completed failure data ``[date, fail]``.
+
+	A plain FIFO :class:`Utils.Cache` evicts the oldest entry once it reaches
+	``maxCount``.  Under a flood of unrelated SSH connections this can drop the
+	entry of a connection that is still open: when one of its later log lines
+	(often one without an IP, e. g. "Too many authentication failures") has to
+	reuse the cached identifier/IP, the failure is no longer attributed and the
+	origin is never banned.
+
+	To avoid that, the cache distinguishes two kinds of entries:
+
+	* *protected* entries - connections that are still open.  Every entry is
+	  protected from its first appearance until a terminal ``MLFFORGET`` /
+	  ``MLFGAINED`` event removes it, so unrelated connections cannot push the
+	  pending state of an open connection out of the cache.
+	* *normal* entries - kept for API symmetry; they are always evictable FIFO.
+
+	The protection state is tracked in a dedicated set and never written into
+	the cached failure dict, so the merge logic in ``_mergeFailure`` keeps its
+	original semantics.  Both kinds remain time limited (``maxTime``), the
+	protected tier alone is capped at ``maxPending`` and the total number of
+	cached entries never exceeds ``maxCount + maxPending``.  Hence the memory
+	consumption has a deterministic upper bound even if every connection stays
+	open, and stale entries are still reclaimed by the TTL.
+	"""
+
+	## Maximal number of normal (evictable) entries kept in the cache.
+	maxCount = 100
+	## Maximal number of protected (still open) entries kept in the cache.
+	maxPending = 100
+	## Lifetime of an entry in seconds (same TTL as the former plain cache).
+	maxTime = 5 * 60
+
+	def __init__(self, maxCount=None, maxPending=None, maxTime=None):
+		if maxCount is not None:
+			self.maxCount = maxCount
+		if maxPending is not None:
+			self.maxPending = maxPending
+		if maxTime is not None:
+			self.maxTime = maxTime
+		## All entries, insertion ordered (FIFO).  Value is ``([date, fail], expiry)``.
+		self._cache = OrderedDict()
+		## Keys belonging to connections that are still open (protected from eviction).
+		self._protected = set()
+		self.__lock = Lock()
+
+	def __len__(self):
+		return len(self._cache)
+
+	def __contains__(self, k):
+		return self.get(k) is not None
+
+	def isProtected(self, k):
+		return k in self._protected
+
+	def _purgeExpired(self, t):
+		for ck, cv in list(self._cache.items()):
+			if cv[1] <= t:
+				self._protected.discard(ck)
+				del self._cache[ck]
+
+	def get(self, k, defv=None):
+		v = self._cache.get(k)
+		if v:
+			if v[1] > MyTime.time():
+				return v[0]
+			self.unset(k)
+		return defv
+
+	def set(self, k, v, protected=None):
+		"""Insert/update an entry.
+
+		``protected`` controls the eviction tier: ``True`` pins the entry for
+		an open connection, ``False`` makes it a normal evictable entry,
+		``None`` keeps the tier the key already has (normal for a new key).
+		"""
+		t = MyTime.time()
+		entry = (v, t + self.maxTime)
+		cache = self._cache
+		with self.__lock:
+			if protected is None:
+				protected = k in self._protected
+			# replacing an existing entry: refresh and move to the FIFO tail:
+			if k in cache:
+				del cache[k]
+			# drop expired entries first (frees slots in both tiers):
+			self._purgeExpired(t)
+			if protected:
+				# the protected tier has its own capacity; evict its oldest
+				# entry when it is full, so its size stays bounded:
+				if len(self._protected) >= self.maxPending:
+					for ck in cache:
+						if ck in self._protected:
+							self._protected.discard(ck)
+							del cache[ck]
+							break
+				self._protected.add(k)
+			else:
+				self._protected.discard(k)
+				# normal entries may only displace other normal entries, never
+				# protected (still open) ones, and only up to the total bound:
+				if len(cache) >= self.maxCount + self.maxPending:
+					for ck in cache:
+						if ck not in self._protected:
+							del cache[ck]
+							break
+			cache[k] = entry
+
+	def unset(self, k):
+		with self.__lock:
+			self._protected.discard(k)
+			self._cache.pop(k, None)
+
+	def clear(self):
+		with self.__lock:
+			self._protected.clear()
+			self._cache.clear()
+
 
 ##
 # Log reader class.
@@ -172,7 +298,9 @@ class Filter(JailThread):
 	def mlfidCache(self):
 		if self.__mlfidCache:
 			return self.__mlfidCache
-		self.__mlfidCache = Utils.Cache(maxCount=100, maxTime=5*60)
+		# two-tier cache: pending (unresolved) failures are protected from being
+		# evicted by a flood of unrelated connections, while the total size stays bounded
+		self.__mlfidCache = FailureIdCache()
 		return self.__mlfidCache
 
 	@property
@@ -832,10 +960,17 @@ class Filter(JailThread):
 			# if forget (disconnect/reset) - remove cached entry:
 			if nfflgs & 2:
 				self.mlfidCache.unset(mlfid)
+			else:
+				# The connection is still open, so keep its entry protected from being
+				# evicted by unrelated connections until a forget/gained event closes it.
+				# The whole cache stays bounded (maxCount + maxPending) and TTL limited,
+				# hence this cannot grow without an upper bound:
+				self.mlfidCache.set(mlfid, mlfidFail, protected=True)
 		elif not (nfflgs & 2): # not mlfforget
 			users = self._updateUsers(fail, fail.get('user'))
 			mlfidFail = [self.__lastDate, fail]
-			self.mlfidCache.set(mlfid, mlfidFail)
+			# a brand new, still open connection is protected as well:
+			self.mlfidCache.set(mlfid, mlfidFail, protected=True)
 		# check users in order to avoid reset failure by multiple logon-attempts:
 		if fail.pop('mlfpending', 0) or users and len(users) > 1:
 			# we've pending failures or new user, reset 'nofail' because of failures or multiple users attempts:

@@ -336,6 +336,75 @@ class BasicFilter(unittest.TestCase):
 					# join should work if all arguments have the same type:
 					"".join([uni_decode(v) for v in (a1, a2, a3)])
 
+	def testMlfidCacheBoundAndEviction(self):
+		## the multi-line failure-id cache must keep an open connection even under
+		## a flood of unrelated connections, while still having a hard size bound:
+		from ..server.filter import FailureIdCache
+		cache = FailureIdCache(maxCount=4, maxPending=3, maxTime=300)
+		setUpMyTime()
+		try:
+			# a protected (open) entry survives many unrelated normal inserts:
+			cache.set('victim', [MyTime.time(), {}], protected=True)
+			for i in range(50):
+				cache.set('n%d' % i, [MyTime.time(), {}], protected=False)
+			self.assertIsNotNone(cache.get('victim'))
+			self.assertTrue(cache.isProtected('victim'))
+			# total size never exceeds the deterministic upper bound:
+			self.assertLessEqual(len(cache), cache.maxCount + cache.maxPending)
+			# protected tier is capped on its own (oldest protected gets evicted):
+			c = FailureIdCache(maxCount=4, maxPending=3, maxTime=300)
+			for i in range(6):
+				c.set('p%d' % i, [MyTime.time(), {}], protected=True)
+			self.assertLessEqual(len(c), c.maxPending)
+			self.assertIsNone(c.get('p0'))
+			self.assertIsNotNone(c.get('p5'))
+			# TTL still applies to protected entries (no unbounded retention):
+			c = FailureIdCache(maxCount=4, maxPending=4, maxTime=300)
+			c.set('exp', [MyTime.time(), {}], protected=True)
+			MyTime.setTime(MyTime.time() + 301)
+			self.assertIsNone(c.get('exp'))
+			self.assertFalse(c.isProtected('exp'))
+		finally:
+			tearDownMyTime()
+
+	def testMlfidPendingFailureNotLostUnderFlood(self):
+		## Regression: an IP-less failure line reuses the IP cached for an open
+		## connection.  A flood of unrelated connections must not evict that entry,
+		## otherwise the source that should be banned is silently missed.
+		f = Filter(None)
+		f.setMaxLines(1)
+		f.checkFindTime = False
+		f.inOperation = False
+		f.prefRegex = r'^svc\[<F-MLFID>\d+</F-MLFID>\] <F-CONTENT>.+</F-CONTENT>$'
+		f.addFailRegex(r'^connect from <ADDR>$|^ping$|^toomany$')
+		# victim connection caches its IP and stays open (with periodic activity):
+		f.processLine('svc[1] connect from 192.0.2.77')
+		# many unrelated, one-shot connections interleave with victim activity:
+		for i in range(2, 250):
+			f.processLine('svc[%d] connect from 198.51.100.%d' % (i, i % 250 + 1))
+			if i % 25 == 0:
+				f.processLine('svc[1] ping')
+		f.processLine('svc[1] ping')
+		# the cache must stay bounded:
+		cache = f.mlfidCache
+		self.assertLessEqual(len(cache),
+			cache.maxCount + getattr(cache, 'maxPending', 0))
+		# the IP-less failure line still resolves to the victim's cached IP:
+		out = f.processLine('svc[1] toomany')
+		ips = set(str(fid) for _, fid, _, _ in out if fid is not None)
+		self.assertIn('192.0.2.77', ips)
+		# a terminal forget event removes the entry again:
+		f2 = Filter(None)
+		f2.setMaxLines(1)
+		f2.checkFindTime = False
+		f2.inOperation = False
+		f2.prefRegex = r'^svc\[<F-MLFID>\d+</F-MLFID>\] <F-CONTENT>.+</F-CONTENT>$'
+		f2.addFailRegex(r'^start$|^<F-MLFFORGET>closed</F-MLFFORGET>$')
+		f2.processLine('svc[9] start')
+		self.assertEqual(len(f2.mlfidCache), 1)
+		f2.processLine('svc[9] closed')
+		self.assertEqual(len(f2.mlfidCache), 0)
+
 
 class IgnoreIP(LogCaptureTestCase):
 
