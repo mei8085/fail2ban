@@ -250,9 +250,18 @@ class BanTimeIncrDB(LogCaptureTestCase):
 			[(2, stime + 15, 20)]
 		)
 		# get a ticket already banned in all jails:
+		# overall mode returns additionally the per-jail count of the given jail
+		# (4th column; 0 here as the empty-name jail does not exist):
 		self.assertEqual(
-			[(banCount, timeOfBan, lastBanTime) for banCount, timeOfBan, lastBanTime in self.db.getBan(ip, '', None, True)],
-			[(2, stime + 15, 20)]
+			[(banCount, timeOfBan, lastBanTime, jailBanCount)
+				for banCount, timeOfBan, lastBanTime, jailBanCount in self.db.getBan(ip, '', None, True)],
+			[(2, stime + 15, 20, 0)]
+		)
+		# overall count equals the per-jail count as long as only one jail is involved:
+		self.assertEqual(
+			[(banCount, timeOfBan, lastBanTime, jailBanCount)
+				for banCount, timeOfBan, lastBanTime, jailBanCount in self.db.getBan(ip, jail, None, True)],
+			[(2, stime + 15, 20, 2)]
 		)
 		# check other optional parameters of getBan:
 		self.assertEqual(
@@ -421,8 +430,13 @@ class BanTimeIncrDB(LogCaptureTestCase):
 			self.assertEqual(row, (2, stime-6000, 12000))
 			break
 		# get max values for this ip (over all jails):
-		for row in self.db.getBan(ip, overalljails=True):
-			self.assertEqual(row, (3, stime, 18000))
+		# the 4th column is the ban count scoped to the given jail, so the
+		# overall count (3) is never mixed with the per-jail counts (1 and 2):
+		for row in self.db.getBan(ip, jail1, overalljails=True):
+			self.assertEqual(row, (3, stime, 18000, 1))
+			break
+		for row in self.db.getBan(ip, jail2, overalljails=True):
+			self.assertEqual(row, (3, stime, 18000, 2))
 			break
 		# test restoring bans from database:
 		jail1.restoreCurrentBans(correctBanTime=False)
@@ -446,6 +460,80 @@ class BanTimeIncrDB(LogCaptureTestCase):
 		# jail2 does not restore any bans (because all ban tickets should be already expired: stime-6000):
 		jail2.restoreCurrentBans()
 		self.assertEqual(jail2.getFailTicket(), False)
+
+	def testBanTimeIncrOverallJails(self):
+		"""The ban count must not be re-counted on every jail switch.
+
+		Several jails tracking the same ip with ``bantime.overalljails=true``
+		must keep one per-jail ban count per bips row, whereas the incremental
+		ban time (multiplier) follows the real total number of bans of the ip.
+		"""
+		if Fail2BanDb is None: # pragma: no cover
+			return
+		# two jails sharing the same database, both with overalljails enabled:
+		jail1 = DummyJail(name='JailOverall1', backend='polling')
+		jail1.filter.ignoreSelf = False
+		jail1.database = self.db
+		self.db.addJail(jail1)
+		jail2 = DummyJail(name='JailOverall2', backend='polling')
+		jail2.filter.ignoreSelf = False
+		jail2.database = self.db
+		self.db.addJail(jail2)
+		for jail in (jail1, jail2):
+			jail.actions.setBanTime(10)
+			jail.setBanTimeExtra('increment', 'true')
+			jail.setBanTimeExtra('overalljails', 'true')
+			jail.setBanTimeExtra('multipliers', '1 2 4 8 16 32 64 128 256 512 1024 2048')
+
+		ip = "192.0.2.21"
+		stime = int(MyTime.time())
+		# expected ban time = base 10 * multiplier indexed by the prior total
+		# number of bans of this ip (jail independent):
+		multipliers = (1, 2, 4, 8, 16, 32, 64, 128)
+		# alternate the bans between the two jails (8 real ban events):
+		for i in range(8):
+			jail = jail1 if i % 2 == 0 else jail2
+			ticket = FailTicket(ip, stime + i * 100, [])
+			# as BanManager.addBanTicket does for a not yet banned ticket:
+			ticket.incrBanCount()
+			# observer calculates the (possibly increased) ban time:
+			banTime = self.Observer.incrBanTime(jail, 10, ticket)
+			self.assertEqual(banTime, 10 * multipliers[i])
+			self.db.addBan(jail, ticket)
+
+		# each jail saw exactly 4 bans - its bips row must keep that per-jail
+		# count (and never the overall sum written back):
+		# last ban in jail1 was the 7th event (multiplier 64 -> 640s):
+		self.assertEqual(self.db.getBan(ip, jail1), [(4, stime + 600, 640)])
+		# last ban in jail2 was the 8th event (multiplier 128 -> 1280s):
+		self.assertEqual(self.db.getBan(ip, jail2), [(4, stime + 700, 1280)])
+		# overall count is the sum of the per-jail counts = 8 (not an inflated value):
+		self.assertEqual(
+			[row[:3] for row in self.db.getBan(ip, jail1, overalljails=True)],
+			[(8, stime + 700, 640 + 1280)]
+		)
+		# 4th column exposes the per-jail count of the queried jail separately:
+		self.assertEqual(
+			[row[3] for row in self.db.getBan(ip, jail1, overalljails=True)], [4])
+		self.assertEqual(
+			[row[3] for row in self.db.getBan(ip, jail2, overalljails=True)], [4])
+
+		# the ban time multiplier follows the real total number of bans:
+		# next (9th) ban uses multiplier index 8 -> 10 * 256 = 2560, regardless
+		# of which jail triggers it:
+		ticket = FailTicket(ip, stime + 800, [])
+		ticket.incrBanCount()
+		banTime = self.Observer.incrBanTime(jail1, 10, ticket)
+		self.assertEqual(banTime, 2560)
+		# ticket keeps the per-jail count (4 prior bans in jail1 + 1), not the global one:
+		self.assertEqual(ticket.getBanCount(), 5)
+
+		# restart: each jail restores its own per-jail count only:
+		for jail, count in ((jail1, 4), (jail2, 4)):
+			tickets = self.db.getCurrentBans(jail=jail, fromtime=stime,
+				correctBanTime=False)
+			self.assertEqual(len(tickets), 1)
+			self.assertEqual(tickets[0].getBanCount(), count)
 
 	def testObserver(self):
 		if Fail2BanDb is None: # pragma: no cover

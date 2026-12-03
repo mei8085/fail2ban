@@ -377,13 +377,25 @@ class ObserverThread(JailThread):
 		logSys.debug("[%s] Observer: failure found %s", jail.name, ip)
 		# increase retry count for known (bad) ip, corresponding banCount of it (one try will count than 2, 3, 5, 9 ...)  :
 		banCount = 0
+		jailBanCount = 0
 		retryCount = 1
 		timeOfBan = None
 		try:
 			maxRetry = jail.filter.failManager.getMaxRetry()
 			db = jail.database
 			if db is not None:
-				for banCount, timeOfBan, lastBanTime in db.getBan(ip, jail):
+				overalljails = jail.getBanTimeExtra("overalljails")
+				for row in db.getBan(ip, jail, overalljails=overalljails):
+					# overall jails mode returns additionally the ban count
+					# scoped to the current jail as the fourth column:
+					if overalljails and len(row) > 3:
+						banCount, timeOfBan, lastBanTime, jailBanCount = row
+					else:
+						banCount, timeOfBan, lastBanTime = row
+						jailBanCount = banCount
+					# the retry multiplier considers the real number of bans
+					# (overall across jails if enabled), but the ticket keeps the
+					# per-jail count only, so bans are not re-counted per jail:
 					banCount = max(banCount, ticket.getBanCount())
 					retryCount = ((1 << (banCount if banCount < 20 else 20))/2 + 1)
 					# if lastBanTime == -1 or timeOfBan + lastBanTime * 2 > MyTime.time():
@@ -399,12 +411,14 @@ class ObserverThread(JailThread):
 			if retryCount <= 1:
 				return
 			# retry counter was increased - add it again:
-			logSys.info("[%s] Found %s, bad - %s, %s # -> %s%s", jail.name, ip, 
+			logSys.info("[%s] Found %s, bad - %s, %s # -> %s%s", jail.name, ip,
 				MyTime.time2str(unixTime), banCount, retryCount,
 				(', Ban' if retryCount >= maxRetry else ''))
 			# retryCount-1, because a ticket was already once incremented by filter self
 			retryCount = jail.filter.failManager.addFailure(ticket, retryCount - 1, True)
-			ticket.setBanCount(banCount)
+			# keep the per-jail count on the ticket (monotonic - setBanCount
+			# does not lower an already greater count):
+			ticket.setBanCount(max(jailBanCount, ticket.getBanCount()))
 			# after observe we have increased attempt count, compare it >= maxretry ...
 			if retryCount >= maxRetry:
 				# perform the banning of the IP now (again)
@@ -440,22 +454,32 @@ class ObserverThread(JailThread):
 		# check ip was already banned (increment time of ban):
 		try:
 			if banTime > 0 and be.get('increment', False):
+				overalljails = be.get('overalljails', False)
 				# search IP in database and increase time if found:
-				for banCount, timeOfBan, lastBanTime in \
-					jail.database.getBan(ip, jail, overalljails=be.get('overalljails', False)) \
-				:
-					# increment count in ticket (if still not increased from banmanager, test-cases?):
-					if banCount >= ticket.getBanCount():
-						ticket.setBanCount(banCount+1)
+				for row in jail.database.getBan(ip, jail, overalljails=overalljails):
+					# overall jails mode returns additionally the ban count
+					# scoped to the current jail as the fourth column:
+					if overalljails and len(row) > 3:
+						banCount, timeOfBan, lastBanTime, jailBanCount = row
+					else:
+						banCount, timeOfBan, lastBanTime = row
+						jailBanCount = banCount
+					# ticket's ban count is per-jail only (the value persisted in
+					# bips for this jail), so a global (overall jails) count must
+					# never be written back into this jail's ticket/row, otherwise
+					# the same bans get counted again on every jail switch:
+					if jailBanCount >= ticket.getBanCount():
+						ticket.setBanCount(jailBanCount+1)
 					logSys.debug('IP %s was already banned: %s #, %s', ip, banCount, timeOfBan);
-					# calculate new ban time
+					# calculate new ban time - the multiplier follows the real
+					# number of bans of this ip (overall across jails if enabled):
 					if banCount > 0:
 						banTime = be['evformula'](self.BanTimeIncr(banTime, banCount))
 					ticket.setBanTime(banTime)
 					# check current ticket time to prevent increasing for twice read tickets (restored from log file besides database after restart)
 					if ticket.getTime() > timeOfBan:
-						logSys.info('[%s] IP %s is bad: %s # last %s - incr %s to %s' % (jail.name, ip, banCount, 
-							MyTime.time2str(timeOfBan), 
+						logSys.info('[%s] IP %s is bad: %s # last %s - incr %s to %s' % (jail.name, ip, banCount,
+							MyTime.time2str(timeOfBan),
 							MyTime.seconds2str(orgBanTime), MyTime.seconds2str(banTime)))
 					else:
 						ticket.restored = True

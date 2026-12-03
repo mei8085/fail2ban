@@ -747,15 +747,27 @@ class Fail2BanDb(object):
 	@commitandrollback
 	def getBan(self, cur, ip, jail=None, forbantime=None, overalljails=None, fromtime=None):
 		ip = str(ip)
+		# jail may be given as jail object or its name (some callers/tests pass a string):
+		jailName = getattr(jail, 'name', jail)
+		# The bancount of each bips row is scoped to its jail (number of bans of
+		# the ip in that jail only).  In overall jails mode we additionally need
+		# the real total number of bans over all jails - summing the per-jail
+		# counts - instead of reusing a previously persisted overall value, which
+		# would be counted again and again on each ban (exponential growth).
+		queryArgs = []
 		if not overalljails:
 			query = "SELECT bancount, timeofban, bantime FROM bips"
 		else:
-			query = "SELECT sum(bancount), max(timeofban), sum(bantime) FROM bips"
+			query = ("SELECT sum(bancount), max(timeofban), sum(bantime),"
+				# per-jail ban count of the current jail (or 0 if none yet):
+				" coalesce(max(CASE WHEN jail = ? THEN bancount ELSE NULL END), 0)"
+				" FROM bips")
+			queryArgs.append(jailName if jailName is not None else '')
 		query += " WHERE ip = ?"
-		queryArgs = [ip]
+		queryArgs.append(ip)
 		if not overalljails and jail is not None:
 			query += " AND jail=?"
-			queryArgs.append(jail.name)
+			queryArgs.append(jailName)
 		if forbantime is not None:
 			query += " AND timeofban > ?"
 			queryArgs.append(MyTime.time() - forbantime)
