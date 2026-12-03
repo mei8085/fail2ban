@@ -36,6 +36,12 @@ ver. 1.1.2-dev-1 (20??/??/??) - development nightly edition
   `paths-arch.conf`, `paths-fedora.conf`, `paths-opensuse.conf` - nftables, `paths-freebsd.conf`, `paths-osx.conf ` - pf;
 
 ### New Features and Enhancements
+* `logtimezone` (and `fail2ban-regex --timezone`) now support IANA named time zones (e. g. `Europe/Berlin`)
+  and the keyword `local` for the host local time zone. The UTC offset of a named zone is computed from the
+  date of each log line, so daylight saving time switches - including ambiguous (repeated) and non-existent
+  local times - as well as day/year rollover of year-less log entries are handled correctly in `findtime`,
+  `fail2ban-regex` and `seekToTime`. Fixed offsets, explicit offsets and zone abbreviations keep their
+  previous behavior; `zoneinfo` is used with `backports.zoneinfo`/`pytz` as fall-back on older Python versions.
 * `filter.d/authelia.conf` - new filter and jail for Authelia 2FA/SSO authentication portal supporting file and json log formats (gh-4005)
 * `filter.d/cowrie.conf` - new filter and jail for Cowrie SSH/Telnet honeypot JSON log output (gh-4216)
 * `filter.d/exim.conf` - several new rules for mode `aggressive` (TLS error, SMTP syntax error, timeouts, rejected commands)

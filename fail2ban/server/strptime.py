@@ -17,18 +17,16 @@
 # along with Fail2Ban; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-import re
 import time
 import calendar
 import datetime
 from _strptime import LocaleTime, TimeRE, _calc_julian_from_U_or_W
 
 from .mytime import MyTime
+from .timezone import TZ_ABBR_RE, TimeZone, getTimeZone
+from . import timezone as _timezone
 
 locale_time = LocaleTime()
-
-TZ_ABBR_RE = r"[A-Z](?:[A-Z]{2,4})?"
-FIXED_OFFSET_TZ_RE = re.compile(r"(%s)?([+-][01]\d(?::?\d{2})?)?$" % (TZ_ABBR_RE,))
 
 timeRE = TimeRE()
 
@@ -139,40 +137,38 @@ def getTimePatternRE():
 
 
 def validateTimeZone(tz):
-	"""Validate a timezone and convert it to offset if it can (offset-based TZ).
+	"""Validate a time zone and return its :class:`TimeZone` wrapper.
 
-	For now this accepts the UTC[+-]hhmm format (UTC has aliases GMT/Z and optional).
-	Additionally it accepts all zone abbreviations mentioned below in TZ_STR.
-	Note that currently this zone abbreviations are offset-based and used fixed
-	offset without automatically DST-switch (if CET used then no automatically CEST-switch).
-	
-	In the future, it may be extended for named time zones (such as Europe/Paris)
-	present on the system, if a suitable tz library is present (pytz).
+	Historically this returned an integer offset (minutes) for fixed offset
+	zones; it now returns a :class:`~fail2ban.server.timezone.TimeZone` (see
+	:func:`fail2ban.server.timezone.validateTimeZone`), whose offset for a
+	given log line date is available via :meth:`TimeZone.getOffset`.
+	Raises :class:`ValueError` for unknown/unsupported values.
 	"""
-	if tz is None:
-		return None
-	m = FIXED_OFFSET_TZ_RE.match(tz)
-	if m is None:
-		raise ValueError("Unknown or unsupported time zone: %r" % tz)
-	tz = m.groups()
-	return zone2offset(tz, 0)
+	return _timezone.validateTimeZone(tz)
 
 def zone2offset(tz, dt):
 	"""Return the proper offset, in minutes according to given timezone at a given time.
 
 	Parameters
 	----------
-	tz: symbolic timezone or offset (for now only TZA?([+-]hh:?mm?)? is supported,
-		as value are accepted:
-		  int offset;
-		  string in form like 'CET+0100' or 'UTC' or '-0400';
-		  tuple (or list) in form (zone name, zone offset);
-	dt: datetime instance for offset computation (currently unused)
+	tz: symbolic timezone or offset, accepted values:
+	  int offset (minutes);
+	  string in form like 'CET+0100' or 'UTC' or '-0400' or 'Europe/Berlin'
+	  or 'local' (host local time zone);
+	  tuple (or list) in form (zone name, zone offset);
+	  a :class:`~fail2ban.server.timezone.TimeZone` instance;
+	dt: naive datetime instance for offset computation (used by named zones
+	    to determine the offset valid at that local date, e. g. DST switch);
 	"""
+	if tz is None:
+		return None
+	if isinstance(tz, TimeZone):
+		return tz.getOffset(dt)
 	if isinstance(tz, int):
 		return tz
 	if isinstance(tz, str):
-		return validateTimeZone(tz)
+		return getTimeZone(tz).getOffset(dt)
 	tz, tzo = tz
 	if tzo is None or tzo == '': # without offset
 		return TZ_ABBR_OFFS[tz]
@@ -205,7 +201,7 @@ def reGroupDictStrptime(found_dict, msec=False, default_tz=None):
 	"""
 
 	now = \
-	year = month = day = tzoffset = \
+	year = month = day = tzoffset = tzobj = \
 	weekday = julian = week_of_year = None
 	hour = minute = second = fraction = 0
 	for key, val in found_dict.items():
@@ -276,7 +272,9 @@ def reGroupDictStrptime(found_dict, msec=False, default_tz=None):
 			if z in ("Z", "UTC", "GMT"):
 				tzoffset = 0
 			else:
-				tzoffset = zone2offset(z, 0); # currently offset-based only
+				# explicit zone in the log line (offset and/or abbreviation -
+				# fixed offsets only, computed once date is known below):
+				tzobj = z
 
 	# Fail2Ban will assume it's this year
 	assume_year = False
@@ -310,10 +308,18 @@ def reGroupDictStrptime(found_dict, msec=False, default_tz=None):
 	# Actually create date
 	date_result =  datetime.datetime(
 		year, month, day, hour, minute, second, fraction)
-	# Correct timezone if not supplied in the log linge
-	if tzoffset is None and default_tz is not None:
-		tzoffset = zone2offset(default_tz, date_result)
-	# Add timezone info
+	# Resolve time zone: an explicit zone from the log line wins, otherwise
+	# the default zone of the detector is used.  The offset is computed for
+	# the date of this very log line, so named (IANA) zones follow their
+	# daylight saving time rules and each line gets its own offset.
+	if tzoffset is None:
+		if tzobj is not None:
+			tzobj = getTimeZone(tzobj) if isinstance(tzobj, str) else tzobj
+			tzoffset = tzobj.getOffset(date_result)
+		elif default_tz is not None:
+			tzobj = getTimeZone(default_tz) if isinstance(default_tz, str) else default_tz
+			tzoffset = tzobj.getOffset(date_result)
+	# Add timezone info (convert local time to UTC)
 	if tzoffset is not None:
 		date_result -= datetime.timedelta(seconds=tzoffset * 60)
 

@@ -308,6 +308,25 @@ class BasicFilter(unittest.TestCase):
 		self.assertEqual(self.filter.getLogTimeZone(), 'UTC+0200')
 		self.assertRaises(ValueError, self.filter.setLogTimeZone, 'not-a-time-zone')
 
+	def testNamedLogTimeZone(self):
+		# IANA named zones must be accepted (and rejected if unknown):
+		try:
+			self.filter.setLogTimeZone('Europe/Berlin')
+		except ValueError as e: # pragma: no cover - no tz database
+			raise unittest.SkipTest('no IANA tz database available: %s' % e)
+		self.assertEqual(self.filter.getLogTimeZone(), 'Europe/Berlin')
+		self.filter.setLogTimeZone('local')
+		self.assertEqual(self.filter.getLogTimeZone(), 'local')
+		self.assertRaises(ValueError, self.filter.setLogTimeZone, 'Not/AZone')
+		# the detector holds a validated time zone wrapper, not the string:
+		self.filter.setLogTimeZone('Europe/Berlin')
+		self.assertEqual(
+			self.filter.dateDetector.default_tz.getOffset(
+				datetime.datetime(2005, 1, 23, 15, 0)), 60)
+		self.assertEqual(
+			self.filter.dateDetector.default_tz.getOffset(
+				datetime.datetime(2005, 7, 23, 15, 0)), 120)
+
 	def testAssertWrongTime(self):
 		self.assertRaises(AssertionError, 
 			lambda: _assert_equal_entries(self, 

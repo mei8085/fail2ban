@@ -213,7 +213,17 @@ Force the time zone for log lines that don't have one.
 
 If this option is not specified, log lines from which no explicit time zone has been found are interpreted by fail2ban in its own system time zone, and that may turn to be inappropriate. While the best practice is to configure the monitored applications to include explicit offsets, this option is meant to handle cases where that is not possible.
 
-The supported time zones in this option are those with fixed offset: Z, UTC[+-]hhmm (you can also use GMT as an alias to UTC).
+The supported time zones in this option are:
+.RS
+.IP \(bu 4
+fixed offsets and zone abbreviations: Z, UTC[+-]hhmm (GMT is an alias of UTC), e. g. UTC+0200, GMT-0100, CET, CEST;
+.IP \(bu 4
+IANA named time zones, e. g. Europe/Berlin or America/New_York. Unlike a fixed offset, the UTC offset of a named zone is computed for the date of each log line, so daylight saving time switches (including repeated and non-existent local times) are handled automatically;
+.IP \(bu 4
+"local" (or "host") to force the interpretation in the host local time zone of the machine running fail2ban.
+.RE
+
+The time zone database (tzdata) must be available on the system for IANA named time zones; on Python versions older than 3.9 the backports.zoneinfo or pytz package can provide it.
 
 This option has no effect on log lines on which an explicit time zone has been found.
 Examples:
@@ -223,6 +233,8 @@ Examples:
         logtimezone = UTC
         logtimezone = UTC+0200
         logtimezone = GMT-0100
+        logtimezone = Europe/Berlin
+        logtimezone = local
 .fi
 .RE
 

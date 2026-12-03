@@ -470,6 +470,9 @@ class DateDetector(object):
 
 	@default_tz.setter
 	def default_tz(self, value):
+		# validate raises ValueError for unknown zones; store the reusable
+		# TimeZone wrapper (offset is computed per log line date, so named
+		# zones follow their DST rules):
 		self.__default_tz = validateTimeZone(value)
 
 	def getTime(self, line, timeMatch=None):

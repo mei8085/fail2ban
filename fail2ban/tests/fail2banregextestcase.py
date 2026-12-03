@@ -253,6 +253,26 @@ class Fail2banRegexTest(LogCaptureTestCase):
 		self.assertLogged('141.3.81.106  Sun Aug 14 11:53:59 2005')
 		self.assertLogged('141.3.81.106  Sun Aug 14 11:54:59 2005')
 
+	def testNamedTimeZone(self):
+		# IANA named zones and the host local zone must be accepted by the
+		# --timezone option (offset is computed per log line date):
+		for tz in ("Europe/Berlin", "local"):
+			try:
+				self.assertTrue(_test_exec(
+					"--datepattern",
+					r"^(?:%a )?%b %d %H:%M:%S(?:\.%f)?(?: %ExY)?",
+					"--timezone", tz,
+					"--print-no-missed",
+					FILENAME_02, RE_00
+				))
+			except ValueError as e: # pragma: no cover - no tz database
+				raise unittest.SkipTest("tz %r unavailable: %s" % (tz, e))
+			self.assertLogged('Lines: 13 lines, 0 ignored, 5 matched, 8 missed')
+			self.pruneLog()
+		# an unknown zone must be rejected:
+		self.assertRaises(ValueError, _test_exec,
+			"--timezone", "Not/AZone", FILENAME_02, RE_00)
+
 	def testVerboseFullSshd(self):
 		self.assertTrue(_test_exec(
 		"-l", "notice", # put down log-level, because of too many debug-messages

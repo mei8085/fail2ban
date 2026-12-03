@@ -140,7 +140,9 @@ def get_opt_parser():
 		Option("-d", "--datepattern",
 			   help="set custom pattern used to match date/times"),
 		Option("--timezone", "--TZ", action='store', default=None,
-			   help="set time-zone used by convert time format"),
+			   help="set time-zone used to interpret log lines without an "
+					"explicit time zone (fixed offset like UTC+0200, IANA "
+					"name like Europe/Berlin, or 'local' for host time zone)"),
 		Option("-e", "--encoding", default=PREFER_ENC,
 			   help="File encoding. Default: system locale"),
 		Option("-r", "--raw", action='store_true', default=False,

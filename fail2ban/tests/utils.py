@@ -373,6 +373,7 @@ def gatherTests(regexps=None, opts=None):
 	from . import filtertestcase
 	from . import servertestcase
 	from . import datedetectortestcase
+	from . import timezonetestcase
 	from . import actiontestcase
 	from . import actionstestcase
 	from . import sockettestcase
@@ -471,6 +472,9 @@ def gatherTests(regexps=None, opts=None):
 	# DateDetector
 	tests.addTest(loadTests(datedetectortestcase.DateDetectorTest))
 	tests.addTest(loadTests(datedetectortestcase.CustomDateFormatsTest))
+	# Time zones (fixed offsets, abbreviations, IANA named zones, DST)
+	tests.addTest(loadTests(timezonetestcase.TimeZoneTest))
+	tests.addTest(loadTests(timezonetestcase.DateDetectorTimeZoneTest))
 	# Filter Regex tests with sample logs
 	tests.addTest(loadTests(samplestestcase.FilterSamplesRegex))
 
