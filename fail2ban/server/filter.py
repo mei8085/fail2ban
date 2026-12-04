@@ -29,6 +29,8 @@ import os
 import re
 import sys
 import time
+from collections import OrderedDict
+from threading import RLock
 
 from .actions import Actions
 from .failmanager import FailManagerEmpty, FailManager
@@ -1011,6 +1013,74 @@ class Filter(JailThread):
 		return ret
 
 
+class _LineDedup:
+	"""Per-filter deduplication of log lines shared by several readers.
+
+	A physical log line is identified by the identity of its file
+	(``st_dev``/``st_ino``) and its byte offset at the beginning of the
+	line.  The first reader which processes a line owns the key; any other
+	reader which reaches the same line (another monitored path pointing at
+	the same file, a hardlink/symlink alias, or a temporary rotation
+	catch-up reader for the same historical content) skips it, so the same
+	failure is counted exactly once and ban counters are never amplified.
+
+	Keys owned by a removed ``FileContainer`` are released explicitly
+	(see :meth:`release`) so that removing and re-adding the same path keeps
+	the established re-processing semantics.  Keys of an in-place
+	rewrite/truncate identity can be invalidated with :meth:`forget`.
+	"""
+
+	def __init__(self, max_per_file=20000):
+		## fid (dev, ino) -> OrderedDict(line-start offset -> reader token)
+		self._seen = dict()
+		self._max_per_file = max_per_file
+		self._lock = RLock()
+
+	def check(self, fid, offset, token):
+		"""Register a line about to be processed.
+
+		Returns ``True`` when the same physical line was already processed
+		by a different reader (the caller must skip it); ``False`` when the
+		line is new for this reader and shall be processed.
+		"""
+		if fid is None:
+			return False
+		with self._lock:
+			lines = self._seen.get(fid)
+			if lines is None:
+				lines = OrderedDict()
+				self._seen[fid] = lines
+			owner = lines.get(offset)
+			if owner is not None and owner != token:
+				return True
+			# record (or re-affirm) ownership and keep the offset recent:
+			lines[offset] = token
+			lines.move_to_end(offset)
+			while len(lines) > self._max_per_file:
+				lines.popitem(last=False)
+			return False
+
+	def release(self, token):
+		"""Drop all line keys owned by the given reader token."""
+		with self._lock:
+			for fid in list(self._seen.keys()):
+				lines = self._seen[fid]
+				for offset in list(lines.keys()):
+					if lines[offset] == token:
+						del lines[offset]
+				if not lines:
+					del self._seen[fid]
+
+	def forget(self, fid):
+		"""Drop all line keys of a file identity (e.g. after in-place rewrite)."""
+		with self._lock:
+			self._seen.pop(fid, None)
+
+	def clear(self):
+		with self._lock:
+			self._seen.clear()
+
+
 class FileFilter(Filter):
 
 	def __init__(self, jail, **kwargs):
@@ -1018,6 +1088,9 @@ class FileFilter(Filter):
 		## The log file path.
 		self.__logs = dict()
 		self.__autoSeek = dict()
+		## Positional line dedup shared by all log containers and rotation
+		## catch-up readers of this filter (prevents counting aliased content twice):
+		self._lineDedup = _LineDedup()
 
 	##
 	# Add a log file path
@@ -1059,7 +1132,15 @@ class FileFilter(Filter):
 		except KeyError:
 			return
 		logSys.info("Removed logfile: %r", path)
+		# release positional dedup keys owned by this container, so a later
+		# re-add of the same path starts with the established re-processing:
+		self._lineDedup.release(id(log))
+		self.__autoSeek.pop(path, None)
 		self._delLogPath(path)
+		# Note: the container handler is always closed by the finally block
+		# of the getFailures cycle using it (and is None between cycles), so
+		# no explicit close here is needed; closing from another thread could
+		# race with an in-flight read of this same container.
 		return
 
 	def _delLogPath(self, path): # pragma: no cover - overwritten function
@@ -1153,7 +1234,7 @@ class FileFilter(Filter):
 					# if default, seek to "current time" - "find time":
 					if isinstance(startTime, bool):
 						startTime = MyTime.time() - self.getFindTime()
-					# prevent completely read of big files first time (after start of service), 
+					# prevent completely read of big files first time (after start of service),
 					# initial seek to start time using half-interval search algorithm:
 					try:
 						self.seekToTime(log, startTime)
@@ -1163,18 +1244,21 @@ class FileFilter(Filter):
 						logSys.exception(e)
 						return False
 
+			# Rotation handoff: a rotation detected by log.open() may leave
+			# failure records written at the tail of the previous file
+			# identity unread (they were appended after our last position
+			# but before/while the rotation). Catch that tail up first, so
+			# the log handoff stays continuous and in chronological order
+			# before the new/current file is processed below.  The handoff
+			# inherits the operation phase of this monitoring relationship
+			# (initial scan vs. live operation) of the current container.
+			effInOperation = inOperation if inOperation is not None else log.inOperation
+			rotation = log.consumeRotation()
+			if rotation is not None:
+				self._processRotationHandoff(log, rotation, effInOperation)
+
 			if has_content:
-				while not self.idle:
-					line = log.readline()
-					if not self.active: break; # jail has been stopped
-					if line is None:
-						# The jail reached the bottom, simply set in operation for this log
-						# (since we are first time at end of file, growing is only possible after modifications):
-						log.inOperation = True
-						break
-					# acquire in operation from log and process:
-					self.inOperation = inOperation if inOperation is not None else log.inOperation
-					self.processLineAndAdd(line)
+				self._processLogLines(log, effInOperation)
 		finally:
 			log.close()
 		if self.jail.database is not None:
@@ -1187,6 +1271,149 @@ class FileFilter(Filter):
 				self._updateDBPending()
 				self._nextUpdateTM = MyTime.time() + Utils.DEFAULT_SLEEP_TIME * 5
 		return True
+
+	def _processLogLines(self, log, inOperation=None):
+		"""Read and process all currently available complete lines of a container.
+
+		The container has to be open already (see :meth:`FileContainer.open`).
+		Stops at end of file (marking the container as in operation), when
+		the filter goes idle or monitoring is stopped.  Lines already processed
+		through another reader aliasing the same physical file are skipped by
+		the shared positional dedup, so each failure is counted at most once.
+		"""
+		token = id(log)
+		fid = log.getFileId()
+		while not self.idle:
+			# byte offset of the line about to be read (line-start boundary):
+			lineStart = log.tell()
+			line = log.readline()
+			if not self.active: # jail has been stopped
+				break
+			if line is None:
+				# The jail reached the bottom, simply set in operation for this log
+				# (since we are first time at end of file, growing is only possible after modifications):
+				log.inOperation = True
+				break
+			# same historical content reachable via several paths/handles:
+			# count the physical line only once for this filter:
+			if self._lineDedup.check(fid, lineStart, token):
+				logSys.log(logging.DEBUG,
+					"Skip duplicate line at offset %s of %s (already processed via another monitored path)",
+					lineStart, log.getFileName())
+				continue
+			# acquire in operation from log and process:
+			self.inOperation = inOperation if inOperation is not None else log.inOperation
+			self.processLineAndAdd(line)
+
+	def _processRotationHandoff(self, currentLog, rotation, inOperation=None):
+		"""Drain unread tail(s) of file identity(ies) superseded by a rotation.
+
+		The rotation itself was already recognized by the existing
+		inode/size/first-line-hash rules inside :meth:`FileContainer.open`;
+		this only supplements the missed tail and processes it before the
+		current (new) file.  Every catch-up reader is temporary and closed
+		here, so detached file resources are released deterministically.
+		"""
+		# An in-place truncate/rewrite replaced the content of the same file
+		# identity: positional dedup keys of the old content must not suppress
+		# the new lines at the same offsets.
+		if rotation.get('same_inode'):
+			self._lineDedup.forget((rotation.get('new_dev'), rotation.get('new_ino')))
+		readers = self._openRotatedReaders(rotation)
+		try:
+			for oldLog in readers:
+				try:
+					logSys.log(logging.MSG,
+						"[%s] Catching up unprocessed tail of rotated log %r from position %s",
+						self.jailName, oldLog.getFileName(), oldLog.getPos())
+					self._processLogLines(oldLog, inOperation)
+				except Exception as e:
+					logSys.error("Error while catching up rotated log tail %r: %r",
+						oldLog.getFileName(), e,
+						exc_info=logSys.getEffectiveLevel() <= logging.DEBUG)
+				finally:
+					# release the rotated file handle as soon as its tail is drained:
+					oldLog.close()
+		finally:
+			for oldLog in readers:
+				try:
+					oldLog.close()
+				except Exception:
+					pass
+
+	def _openRotatedReaders(self, rotation):
+		"""Find and open readers for the previous identity's unread tail.
+
+		Two rotation styles are covered, without changing the existing
+		rotation recognition rules:
+
+		* rename/move-based rotation (logrotate ``create``, newsyslog, ...):
+		  the previous inode remains reachable under another name in the same
+		  directory regardless of the suffix/date pattern (``*.1``,
+		  ``*-20261204``, ...); it is matched by ``(st_dev, st_ino)``.
+		* copytruncate/in-place truncation: the monitored inode was shrunk and
+		  its content was preserved in a copy (typically ``name.1``) which
+		  shares the first-line hash; such a copy is matched by that hash.
+
+		Only candidates containing bytes beyond the last processed position
+		are opened.  The monitored path itself is never used as a candidate
+		(it is handled as the current file by the caller).
+		"""
+		oldPath = rotation.get('path')
+		oldPos = rotation.get('pos') or 0
+		oldFid = (rotation.get('dev'), rotation.get('ino'))
+		oldHash = rotation.get('hash') or ''
+		dirName = os.path.dirname(oldPath) or '.'
+		baseName = os.path.basename(oldPath)
+		try:
+			currentAbs = os.path.normpath(os.path.abspath(rotation.get('new_path') or oldPath))
+		except OSError:
+			currentAbs = oldPath
+		candidates = []
+		matchedFids = set()
+		try:
+			entries = os.listdir(dirName)
+		except OSError as e:
+			logSys.debug("Cannot list log directory %r for rotation catch-up: %s", dirName, e)
+			entries = []
+		for name in entries:
+			cand = os.path.join(dirName, name)
+			try:
+				candAbs = os.path.normpath(os.path.abspath(cand))
+				if candAbs == currentAbs:
+					continue
+				st = os.stat(cand) # follow symlinks (an alias may point at the rotated file)
+			except OSError:
+				continue
+			if not os.path.isfile(cand):
+				continue
+			if st.st_size <= oldPos:
+				continue
+			fid = (st.st_dev, st.st_ino)
+			if (not rotation.get('same_inode') and oldFid[0] is not None
+					and fid == oldFid and fid not in matchedFids):
+				# rename/move rotation: the previous inode is reachable under
+				# another name, regardless of the rotation suffix/date pattern:
+				matchedFids.add(fid)
+				candidates.append((cand, oldPos))
+			elif (rotation.get('shrunk') and rotation.get('same_inode') and oldHash
+					and name.startswith(baseName)
+					and FileContainer.firstLineHash(cand) == oldHash):
+				# copytruncate-style preserved copy (same basename prefix) with
+				# the same first line, while the monitored inode was truncated:
+				candidates.append((cand, oldPos))
+		readers = []
+		encoding = self.getLogEncoding()
+		for cand, pos in candidates:
+			try:
+				oldLog = FileContainer(cand, encoding)
+				if oldLog.open(forcePos=pos):
+					readers.append(oldLog)
+				else:
+					oldLog.close()
+			except Exception as e:
+				logSys.error("Unable to open rotated log %r for catch-up: %r", cand, e)
+		return readers
 
 	##
 	# Seeks to line with date (search using half-interval search algorithm), to start polling from it
@@ -1344,6 +1571,11 @@ class FileContainer:
 		self.__pos4hash = 0
 		self.__hash = ''
 		self.__hashNextTime = time.time() + 30
+		## identity (st_dev, st_ino) of the file currently known to this container:
+		self.__dev = None
+		self.__ino = None
+		## rotation handoff info detected by the last open() (consumed by FileFilter):
+		self.__rotation = None
 		# Try to open the file. Raises an exception if an error occurred.
 		handler = open(filename, 'rb')
 		if doOpen: # fail2ban-regex only (don't need to reopen it and check for rotation)
@@ -1351,6 +1583,7 @@ class FileContainer:
 			return
 		try:
 			stats = os.fstat(handler.fileno())
+			self.__dev = stats.st_dev
 			self.__ino = stats.st_ino
 			if stats.st_size:
 				firstLine = handler.readline()
@@ -1402,6 +1635,39 @@ class FileContainer:
 	def setPos(self, value):
 		self.__pos = value
 
+	def getFileId(self):
+		"""Return the identity ``(st_dev, st_ino)`` of the known file, or None."""
+		if self.__dev is not None and self.__ino is not None:
+			return (self.__dev, self.__ino)
+		return None
+
+	def consumeRotation(self):
+		"""Return and clear the rotation handoff info detected by the last open().
+
+		The info describes the previous file identity (device/inode, last
+		processed position and first-line hash) together with the new stat, so
+		the filter can catch up the unread tail of the superseded file.
+		"""
+		info = self.__rotation
+		self.__rotation = None
+		return info
+
+	@staticmethod
+	def firstLineHash(filename):
+		"""Hash of the first complete line of a file (same rule as rotation detection).
+
+		Returns ``''`` for an empty/unterminated first line and ``None`` when
+		the file cannot be read.
+		"""
+		try:
+			with open(filename, 'rb') as h:
+				firstLine = h.readline()
+		except OSError:
+			return None
+		if firstLine and firstLine != firstLine.rstrip(b'\r\n'):
+			return md5sum(firstLine).hexdigest()
+		return ''
+
 	def open(self, forcePos=None):
 		h = open(self.__filename, 'rb')
 		try:
@@ -1427,7 +1693,24 @@ class FileContainer:
 				if self.__hash != '':
 					logSys.log(logging.MSG, "Log rotation detected for %s, reason: %r", self.__filename,
 						(stats.st_size, self.__pos, stats.st_ino, self.__ino, myHash, self.__hash))
+					# capture the previous identity/position BEFORE resetting,
+					# so the filter can supplement-read the unprocessed tail:
+					self.__rotation = {
+						'path': self.__filename,
+						'new_path': self.__filename,
+						'dev': self.__dev,
+						'ino': self.__ino,
+						'pos': self.__pos,
+						'hash': self.__hash,
+						'new_dev': stats.st_dev,
+						'new_ino': stats.st_ino,
+						'new_size': stats.st_size,
+						'same_inode': (stats.st_ino == self.__ino and
+						               stats.st_dev == self.__dev),
+						'shrunk': stats.st_size < self.__pos,
+					}
 					self.__ino = stats.st_ino
+					self.__dev = stats.st_dev
 					self.__pos = 0
 				self.__hash = myHash
 			# if nothing to read from file yet (empty or no new data):

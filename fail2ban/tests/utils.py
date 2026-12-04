@@ -382,6 +382,7 @@ def gatherTests(regexps=None, opts=None):
 	from . import samplestestcase
 	from . import fail2banclienttestcase
 	from . import fail2banregextestcase
+	from . import rotationhandofftestcase
 
 	if not regexps: # pragma: no cover
 		tests = unittest.TestSuite()
@@ -467,6 +468,10 @@ def gatherTests(regexps=None, opts=None):
 	tests.addTest(loadTests(filtertestcase.DNSUtilsTests))
 	tests.addTest(loadTests(filtertestcase.DNSUtilsNetworkTests))
 	tests.addTest(loadTests(filtertestcase.JailTests))
+	# Rotation handoff (supplement-read of unprocessed tail on rotation):
+	tests.addTest(loadTests(rotationhandofftestcase.LineDedupTests))
+	tests.addTest(loadTests(rotationhandofftestcase.RotationHandoffDirectTests))
+	tests.addTest(loadTests(rotationhandofftestcase.RotationHandoffPollThreadTests))
 
 	# DateDetector
 	tests.addTest(loadTests(datedetectortestcase.DateDetectorTest))
