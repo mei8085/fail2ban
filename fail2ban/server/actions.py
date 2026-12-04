@@ -540,6 +540,11 @@ class Actions(JailThread, Mapping):
 				bTicket = reason.get('ticket', bTicket)
 				# if already banned (otherwise still process some action)
 				if bTicket.banned:
+					# the ban time of the still active ticket was prolonged in ban manager -
+					# propagate the new end of ban to prolongable actions and the persistent
+					# database, so it does not get released too early (e. g. after restart):
+					if reason.get('prolong', 0):
+						self.__prolongBan(bTicket)
 					# compare time of failure occurrence with time ticket was really banned:
 					diftm = ticket.getTime() - bTicket.getTime()
 					# log already banned with following level:
@@ -628,6 +633,54 @@ class Actions(JailThread, Mapping):
 					"Failed to execute ban jail '%s' action '%s' "
 					"info '%r': %s",
 					self._jail.name, name, aInfo, e,
+					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+
+	def __prolongBan(self, ticket):
+		"""Propagate a prolongation of an already active ban.
+
+		The ban manager has prolonged the ticket in memory already. This makes
+		the new end of ban time effective for the actions supporting a prolong
+		operation and the persistent database, so the running protection and the
+		ban reinstated after a restart share the same expiry.
+
+		A failure stays visible: an action unable to prolong is logged as error
+		(never silently treated as synced) and the database is updated only if
+		all prolongable actions accepted the prolongation. The ban count is not
+		changed - a repeated offence merely extends the current ban.
+		"""
+		logSys.notice("[%s] Prolonged ban %s, ban time %s",
+			self._jail.name, ticket.getID(),
+			MyTime.seconds2str(ticket.getBanTime(self.getBanTime())))
+		# propagate to actions supporting a prolong operation:
+		failed = False
+		aInfo = None
+		for name, action in self._actions.items():
+			try:
+				if ticket.restored and getattr(action, 'norestored', False):
+					continue
+				if not action._prolongable:
+					continue
+				if aInfo is None:
+					aInfo = self._getActionInfo(ticket)
+				if not aInfo.immutable: aInfo.reset()
+				action.prolong(aInfo)
+			except Exception as e:
+				failed = True
+				logSys.error(
+					"Failed to execute prolong jail '%s' action '%s' "
+					"info '%r': %s",
+					self._jail.name, name, aInfo, e,
+					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+		# persist the prolonged ban time only once the external protection is in
+		# sync (or no prolongable action needed to be notified), otherwise the
+		# stale expiry in the database must not be masked as already synchronized:
+		if not failed and self._jail.database is not None and not ticket.restored:
+			try:
+				self._jail.database.updateBanTime(self._jail, ticket)
+			except Exception as e:
+				logSys.error(
+					"Failed to persist prolonged ban time jail '%s' for %s: %s",
+					self._jail.name, ticket.getID(), e,
 					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
 
 	def __checkUnBan(self, maxCount=None):

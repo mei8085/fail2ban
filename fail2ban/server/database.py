@@ -603,6 +603,48 @@ class Fail2BanDb(object):
 				data))
 
 	@commitandrollback
+	def updateBanTime(self, cur, jail, ticket):
+		"""Actualize the ban time of an already persisted ban (prolongation).
+
+		Unlike :meth:`addBan` this does neither insert a new ban history entry
+		nor increase the ban count - it only propagates a prolonged ban time of
+		a ticket still banned, so after a restart the ban is reinstated with the
+		same end of ban time as in the running daemon. The original time of ban
+		is intentionally retained (the ban is merely prolonged, not renewed).
+
+		Parameters
+		----------
+		jail : Jail
+			Jail in which the ban has occurred.
+		ticket : BanTicket
+			Ticket of the prolonged ban.
+
+		Returns
+		-------
+		int
+			Number of currently affected (updated) persistent ban entries.
+		"""
+		ip = str(ticket.getID())
+		try:
+			del self._bansMergedCache[(ip, jail)]
+		except KeyError:
+			pass
+		try:
+			del self._bansMergedCache[(ip, None)]
+		except KeyError:
+			pass
+		bantime = ticket.getBanTime(jail.actions.getBanTime())
+		# actualize the current ban (bips) without changing time of ban, count or data:
+		cur.execute(
+			"UPDATE bips SET bantime=? WHERE ip=? AND jail=?",
+			(bantime, ip, jail.name))
+		# and the latest corresponding ban history entry (bans):
+		cur.execute(
+			"UPDATE bans SET bantime=? WHERE ip=? AND jail=? AND timeofban=?",
+			(bantime, ip, jail.name, int(round(ticket.getTime()))))
+		return cur.rowcount
+
+	@commitandrollback
 	def delBan(self, cur, jail, *args):
 		"""Delete a single or multiple tickets from the database.
 

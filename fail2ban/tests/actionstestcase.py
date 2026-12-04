@@ -30,8 +30,10 @@ import tempfile
 
 from ..server.ticket import FailTicket
 from ..server.utils import Utils
+from ..server.observer import ObserverThread, Observers
 from .dummyjail import DummyJail
 from .utils import LogCaptureTestCase, with_alt_time, with_tmpdir, MyTime
+from .databasetestcase import Fail2BanDb
 
 TEST_FILES_DIR = os.path.join(os.path.dirname(__file__), "files")
 
@@ -221,6 +223,246 @@ class ExecuteActions(LogCaptureTestCase):
 		self.assertNotLogged('Ban 192.0.2.1')
 		self.assertLogged('Ban 192.0.2.2')
 		self.assertLogged('Ban 192.0.2.3')
+
+	def _startProlongEnv(self, banTime=100):
+		"""Wire a persistent database and a running observer (as in the daemon)."""
+		# a file backed database works both in memory-db test mode and otherwise;
+		# remember the filename so the tear down helper can remove it:
+		fd, self.__prolongDbFilename = tempfile.mkstemp(".db", "fail2ban_")
+		os.close(fd)
+		db = Fail2BanDb(self.__prolongDbFilename)
+		self.__jail.database = db
+		db.addJail(self.__jail)
+		self.__actions.setBanTime(banTime)
+		obs = ObserverThread()
+		Observers.Main = obs
+		obs.start()
+		obs.db_set(db)
+		obs.add('nop')
+		obs.wait_empty(5)
+		return db, obs
+
+	def _stopProlongEnv(self, db, obs):
+		"""Tear down the observer and the persistent database."""
+		obs.stop()
+		Observers.Main = None
+		db.close()
+		os.remove(self.__prolongDbFilename)
+
+	@with_alt_time
+	@with_tmpdir
+	def testProlongBanPropagation(self, tmp):
+		# a repeated offence while the ticket is still banned prolongs it in the
+		# ban manager; the new end of ban must reach the prolongable actions and
+		# the persistent database, without adding an extra penalty (ban count).
+		db, obs = self._startProlongEnv()
+		prolong_marker = os.path.join(tmp, "prolong")
+		try:
+			act = self.defaultAction()
+			# record each prolongation in a marker file:
+			act.actionprolong = 'printf %%s "<bantime>" >> "%s"' % prolong_marker
+			self.assertTrue(act._prolongable)
+
+			stime = MyTime.time()
+			self.__jail.putFailTicket(FailTicket('192.0.2.10', stime))
+			self.assertEqual(self.__actions._Actions__checkBan(), 1)
+			self.assertLogged('Ban 192.0.2.10')
+			obs.wait_empty(5)
+			self.assertFalse(os.path.exists(prolong_marker))
+
+			# offence repeated 30 seconds later - already banned, but ban gets prolonged:
+			self.pruneLog('[test-phase 1] repeated offence prolongs active ban')
+			MyTime.setTime(stime + 30)
+			self.__jail.putFailTicket(FailTicket('192.0.2.10', stime + 30))
+			self.assertEqual(self.__actions._Actions__checkBan(), 0)
+			# memory reflects the prolongation (start time retained, ban time 100+30):
+			ticket = self.__actions.banManager.getTicket('192.0.2.10')
+			self.assertEqual(ticket.getTime(), stime)
+			self.assertEqual(ticket.getBanTime(100), 130)
+			self.assertEqual(ticket.getEndOfBanTime(100), stime + 130)
+			# no additional penalty - ban count stays at one:
+			self.assertEqual(ticket.getBanCount(), 1)
+			# prolongation notice emitted and the prolong action executed once:
+			self.assertLogged('Prolonged ban 192.0.2.10')
+			self.assertTrue(os.path.exists(prolong_marker))
+			self.assertEqual(open(prolong_marker).read(), '130')
+			# the persistent database shares the same end of ban time:
+			dbticket = db.getCurrentBans(
+				jail=self.__jail, ip='192.0.2.10', fromtime=MyTime.time(),
+				correctBanTime=False)
+			self.assertEqual(dbticket.getBanTime(), 130)
+			self.assertEqual(dbticket.getTime(), int(stime))
+			self.assertEqual(dbticket.getBanCount(), 1)
+
+			# a duplicate that does not extend the end of ban must not prolong anything:
+			self.pruneLog('[test-phase 2] no longer end of ban - no prolongation')
+			self.__jail.putFailTicket(FailTicket('192.0.2.10', stime + 30))
+			self.assertEqual(self.__actions._Actions__checkBan(), 0)
+			self.assertNotLogged('Prolonged ban 192.0.2.10')
+			# no second prolongation command:
+			self.assertEqual(open(prolong_marker).read(), '130')
+			ticket = self.__actions.banManager.getTicket('192.0.2.10')
+			self.assertEqual(ticket.getBanTime(100), 130)
+			self.assertEqual(ticket.getBanCount(), 1)
+		finally:
+			self._stopProlongEnv(db, obs)
+
+	@with_alt_time
+	def testProlongBanWithoutProlongableActionStillPersists(self):
+		# even if no action provides actionprolong, the prolonged ban time has to
+		# be persisted so a restart does not release the IP too early.
+		db, obs = self._startProlongEnv()
+		try:
+			act = self.defaultAction()
+			self.assertFalse(act._prolongable)
+
+			stime = MyTime.time()
+			self.__jail.putFailTicket(FailTicket('192.0.2.11', stime))
+			self.__actions._Actions__checkBan()
+			obs.wait_empty(5)
+			MyTime.setTime(stime + 40)
+			self.__jail.putFailTicket(FailTicket('192.0.2.11', stime + 40))
+			self.assertEqual(self.__actions._Actions__checkBan(), 0)
+			obs.wait_empty(5)
+
+			ticket = self.__actions.banManager.getTicket('192.0.2.11')
+			self.assertEqual(ticket.getEndOfBanTime(100), stime + 140)
+			dbticket = db.getCurrentBans(
+				jail=self.__jail, ip='192.0.2.11', fromtime=MyTime.time(),
+				correctBanTime=False)
+			self.assertEqual(dbticket.getBanTime(), 140)
+			self.assertEqual(dbticket.getTime(), int(stime))
+			self.assertEqual(dbticket.getBanCount(), 1)
+		finally:
+			self._stopProlongEnv(db, obs)
+
+	@with_alt_time
+	def testProlongBanFailureStaysRecognizable(self):
+		# a failing prolongation must be logged as error and must not be masked by
+		# writing the new expiry into the database (the stale expiry stays visible).
+		db, obs = self._startProlongEnv()
+		try:
+			act = self.defaultAction()
+			act.actionprolong = 'exit 1'
+			self.assertTrue(act._prolongable)
+
+			stime = MyTime.time()
+			self.__jail.putFailTicket(FailTicket('192.0.2.12', stime))
+			self.__actions._Actions__checkBan()
+			obs.wait_empty(5)
+			MyTime.setTime(stime + 25)
+			self.__jail.putFailTicket(FailTicket('192.0.2.12', stime + 25))
+			self.assertEqual(self.__actions._Actions__checkBan(), 0)
+
+			self.assertLogged('Failed to execute prolong')
+			# memory is still prolonged ...
+			ticket = self.__actions.banManager.getTicket('192.0.2.12')
+			self.assertEqual(ticket.getBanTime(100), 125)
+			# ... but the database keeps the original expiry, so the failure is not hidden:
+			dbticket = db.getCurrentBans(
+				jail=self.__jail, ip='192.0.2.12', fromtime=MyTime.time(),
+				correctBanTime=False)
+			self.assertEqual(dbticket.getBanTime(), 100)
+		finally:
+			self._stopProlongEnv(db, obs)
+
+	@with_alt_time
+	@with_tmpdir
+	def testProlongPermanentBanStaysPermanent(self, tmp):
+		# repeating a permanent ban must keep it permanent everywhere and not
+		# accumulate the ban count.
+		db, obs = self._startProlongEnv()
+		prolong_marker = os.path.join(tmp, "prolong")
+		try:
+			act = self.defaultAction()
+			act.actionprolong = 'printf %%s "<bantime>" >> "%s"' % prolong_marker
+
+			stime = MyTime.time()
+			first = FailTicket('192.0.2.13', stime)
+			first.setBanTime(-1)
+			self.__jail.putFailTicket(first)
+			self.__actions._Actions__checkBan()
+			obs.wait_empty(5)
+			MyTime.setTime(stime + 25)
+			again = FailTicket('192.0.2.13', stime + 25)
+			again.setBanTime(-1)
+			self.__jail.putFailTicket(again)
+			self.assertEqual(self.__actions._Actions__checkBan(), 0)
+
+			ticket = self.__actions.banManager.getTicket('192.0.2.13')
+			self.assertEqual(ticket.getBanTime(100), -1)
+			self.assertEqual(ticket.getBanCount(), 1)
+			dbticket = db.getCurrentBans(
+				jail=self.__jail, ip='192.0.2.13', fromtime=MyTime.time(),
+				correctBanTime=False)
+			self.assertEqual(dbticket.getBanTime(), -1)
+			self.assertEqual(dbticket.getBanCount(), 1)
+		finally:
+			self._stopProlongEnv(db, obs)
+
+	@with_alt_time
+	@with_tmpdir
+	def testProlongedBanSurvivesRestart(self, tmp):
+		# the whole point of persisting a prolongation: a ban prolonged while the
+		# daemon runs must be reinstated after a restart with the prolonged end of
+		# ban time, not the (shorter) original expiry that would release it early.
+		dbfile = os.path.join(tmp, "fail2ban.db")
+		db = Fail2BanDb(dbfile)
+		obs = ObserverThread()
+		Observers.Main = obs
+		obs.start()
+		obs.db_set(db)
+		try:
+			jail = DummyJail(backend='polling')
+			jail.database = db
+			db.addJail(jail)
+			jail.filter.ignoreSelf = False
+			jail.actions.setBanTime(100)
+			# incremental jails restore bans regardless of their start time, which
+			# is exactly where a prolonged expiry has to survive a restart:
+			jail.setBanTimeExtra('increment', 'true')
+			act = jail.actions
+			act.add('ip')
+			act['ip'].actionban = 'true'
+			act['ip'].actionprolong = 'true'
+			act['ip'].actionunban = 'true'
+
+			stime = MyTime.time()
+			jail.putFailTicket(FailTicket('192.0.2.14', stime))
+			self.assertEqual(jail.actions._Actions__checkBan(), 1)
+			obs.wait_empty(5)
+			# repeat 30 seconds later -> ban prolonged from 100 to 130 seconds:
+			MyTime.setTime(stime + 30)
+			jail.putFailTicket(FailTicket('192.0.2.14', stime + 30))
+			self.assertEqual(jail.actions._Actions__checkBan(), 0)
+			obs.wait_empty(5)
+			ticket = jail.actions.banManager.getTicket('192.0.2.14')
+			self.assertEqual(ticket.getEndOfBanTime(100), stime + 130)
+		finally:
+			obs.stop()
+			Observers.Main = None
+			db.close()
+
+		# simulate a restart at stime+110: the original ban (100s) already expired,
+		# the prolonged one (130s) is still active for 20 seconds:
+		MyTime.setTime(stime + 110)
+		db = Fail2BanDb(dbfile)
+		try:
+			jail = DummyJail(backend='polling')
+			jail.database = db
+			db.addJail(jail)
+			jail.filter.ignoreSelf = False
+			jail.actions.setBanTime(100)
+			jail.setBanTimeExtra('increment', 'true')
+			jail.restoreCurrentBans(correctBanTime=False)
+			restored = jail.getFailTicket()
+			self.assertTrue(restored, "prolonged ban must be reinstated after restart")
+			self.assertEqual(restored.getID(), '192.0.2.14')
+			# remaining ban time: 130 - 110 = 20 seconds (a stale 100s ban would be gone):
+			self.assertEqual(restored.getBanTime() - (MyTime.time() - restored.getTime()), 20)
+			self.assertEqual(restored.getEndOfBanTime(100), stime + 130)
+		finally:
+			db.close()
 
 	def testActionsOutput(self):
 		self.defaultAction()

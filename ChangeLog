@@ -11,6 +11,11 @@ ver. 1.1.2-dev-1 (20??/??/??) - development nightly edition
 -----------
 
 ### Fixes
+* a repeated offence against an IP that is still banned now propagates the prolonged ban time consistently:
+  besides the in-memory ban manager, the new end of ban is applied to the actions supporting `actionprolong`
+  and persisted in the database, so a restart reinstates the ban with the same expiry instead of releasing
+  it at the original (shorter) time; a failed prolongation stays visible as an error and does not mask the
+  stale database expiry, and repeated offences do not accumulate the ban count (no extra penalty)
 * `MyTime.seconds2str` (time intervals in log messages, e. g. ban time): a value rounded up to a whole day, week or year
   is shown in that unit now, like it is already done for an hour, e. g. `86400-5` gives `1d` instead of `24h`,
   `7*86400-10` gives `1w` instead of `7d` and `365*86400-60` gives `1y` instead of `52w 1d`

@@ -308,6 +308,38 @@ class DatabaseTest(LogCaptureTestCase):
 		self.assertTrue(
 			isinstance(tickets[0], FailTicket))
 
+	def testUpdateBanTime(self):
+		self.testAddJail()
+		stime = int(MyTime.time())
+		ticket = FailTicket("127.0.0.1", stime, ["abc\n"])
+		ticket.setBanTime(100)
+		ticket.incrBanCount()
+		self.db.addBan(self.jail, ticket)
+		# prolong the still active ban (without renewing it):
+		ticket.setTime(stime)
+		ticket.setBanTime(160)
+		updated = self.db.updateBanTime(self.jail, ticket)
+		self.assertEqual(updated, 1)
+		# bips keeps the original time of ban and count, only ban time is actualized:
+		self.assertEqual(
+			self.db.getBan("127.0.0.1", self.jail), [(1, int(stime), 160)])
+		# the reinstated ticket reflects the prolonged end of ban time:
+		restored = self.db.getCurrentBans(
+			jail=self.jail, ip="127.0.0.1", fromtime=stime, correctBanTime=False)
+		self.assertEqual(restored.getBanTime(), 160)
+		self.assertEqual(restored.getTime(), stime)
+		self.assertEqual(restored.getBanCount(), 1)
+		# a permanent prolongation is persisted as well:
+		ticket.setBanTime(-1)
+		self.assertEqual(self.db.updateBanTime(self.jail, ticket), 1)
+		restored = self.db.getCurrentBans(
+			jail=self.jail, ip="127.0.0.1", fromtime=stime, correctBanTime=False)
+		self.assertEqual(restored.getBanTime(), -1)
+		# updating an unknown ban changes nothing (no masked success):
+		unknown = FailTicket("127.0.0.2", stime)
+		unknown.setBanTime(160)
+		self.assertEqual(self.db.updateBanTime(self.jail, unknown), 0)
+
 	def testAddBanInvalidEncoded(self):
 		self.testAddJail()
 		# invalid + valid, invalid + valid unicode, invalid + valid dual converted (like in filter:readline by fallback) ...
