@@ -784,7 +784,11 @@ class FileIPAddrSet(IPAddrSet):
 
 	def load(self, forceReload=False, noError=True):
 		"""Load set from file (on demand if needed or by forceReload)
+
+		Returns True if the set was reloaded (the file was modified or
+		forceReload was given), otherwise False.
 		"""
+		reloaded = False
 		try:
 			# load only if needed and modified (or first time load on demand)
 			if self._isModified() or forceReload:
@@ -792,10 +796,12 @@ class FileIPAddrSet(IPAddrSet):
 					ips = f.read()
 				ips = splitwords(ips, ignoreComments=True)
 				self.set(ips)
+				reloaded = True
 		except Exception as e: # pragma: no cover
 			self._nextCheck += 60; # increase interval to check (to 1 minute, to avoid log flood on errors)
 			if not noError: raise e
 			logSys.warning("Retrieving IPs set from %r failed: %s", self.fileName, e)
+		return reloaded
 
 	def __repr__(self):
 		if self._reprName is None:

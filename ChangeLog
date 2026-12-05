@@ -11,6 +11,11 @@ ver. 1.1.2-dev-1 (20??/??/??) - development nightly edition
 -----------
 
 ### Fixes
+* `ignoreip` changes now invalidate the cached ignore verdicts (`ignorecache`) immediately,
+  so `addignoreip`/`delignoreip` commands and modifications of `file:` whitelists take effect
+  on the next lookup instead of being masked by a stale cache entry until its TTL expires;
+  the cache parameters (key template with filter tags, max-count/max-time), `ignorecommand`
+  caching, DNS and `ignoreself` handling, ban restore and reload semantics are retained
 * `MyTime.seconds2str` (time intervals in log messages, e. g. ban time): a value rounded up to a whole day, week or year
   is shown in that unit now, like it is already done for an hour, e. g. `86400-5` gives `1d` instead of `24h`,
   `7*86400-10` gives `1w` instead of `7d` and `365*86400-60` gives `1y` instead of `52w 1d`

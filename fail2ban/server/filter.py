@@ -455,6 +455,21 @@ class Filter(JailThread):
 		else:
 			self.__ignoreCache = None
 
+	def _resetIgnoreCache(self):
+		"""Invalidate cached ignore verdicts (e. g. after ignore list changes).
+
+		The cache itself is retained (with its key template, max-count and max-time
+		parameters), only the cached verdicts are dropped, so the next lookup
+		re-evaluates the current ignore list, ignorecommand and ignoreself rules.
+		"""
+		if self.__ignoreCache:
+			self.__ignoreCache[1].clear()
+
+	@property
+	def _ignoreCacheSize(self):
+		"""Number of currently cached ignore verdicts (0 if caching disabled)."""
+		return len(self.__ignoreCache[1]) if self.__ignoreCache else 0
+
 	def performBan(self, ip=None):
 		"""Performs a ban for IPs (or given ip) that are reached maxretry of the jail."""
 		while True:
@@ -527,6 +542,7 @@ class Filter(JailThread):
 		if ip:
 			ip = DNSUtils.getIPsFromFile(ip.group(1)) # FileIPAddrSet
 			self.__ignoreIpList.append(ip)
+			self._resetIgnoreCache()
 			return
 		# Create IP address object
 		ip = IPAddr(ipstr)
@@ -541,24 +557,30 @@ class Filter(JailThread):
 			self.__ignoreIpSet.add(ip)
 		else:
 			self.__ignoreIpList.append(ip)
+		# invalidate cached ignore verdicts, so the change takes effect immediately:
+		self._resetIgnoreCache()
 
 	def delIgnoreIP(self, ip=None):
 		# clear all:
 		if ip is None:
 			self.__ignoreIpSet.clear()
 			del self.__ignoreIpList[:]
+			self._resetIgnoreCache()
 			return
 		# delete by ip:
 		logSys.debug("  Remove %r from ignore list", ip)
 		# File?
 		if FileIPAddrSet.RE_FILE_IGN_IP.match(ip):
 			self.__ignoreIpList.remove(ip)
+			self._resetIgnoreCache()
 			return
 		# IP / DNS
 		if ip in self.__ignoreIpSet:
 			self.__ignoreIpSet.remove(ip)
 		else:
 			self.__ignoreIpList.remove(ip)
+		# invalidate cached ignore verdicts, so the change takes effect immediately:
+		self._resetIgnoreCache()
 
 	def logIgnoreIp(self, ip, log_ignore, ignore_source="unknown source"):
 		if log_ignore:
@@ -584,8 +606,29 @@ class Filter(JailThread):
 			ip = IPAddr(ip)
 		return self._inIgnoreIPList(ip, ticket, log_ignore)
 
+	def _checkIgnoreIPsModified(self):
+		"""Reload file-based ignore sets if their files changed on disk.
+
+		As the ignore cache is consulted before the ignore list, a cached
+		verdict would otherwise prevent the on-demand reload of a modified
+		``file:`` ignore set (the set is lazily reloaded only inside its
+		``__contains__``). Hence check the file sets up-front and drop cached
+		ignore verdicts whenever one of them was reloaded, so changes of the
+		whitelist files take effect immediately.
+		"""
+		reloaded = False
+		for net in self.__ignoreIpList:
+			if isinstance(net, FileIPAddrSet) and net.load():
+				reloaded = True
+		if reloaded:
+			self._resetIgnoreCache()
+		return reloaded
+
 	def _inIgnoreIPList(self, ip, ticket, log_ignore=True):
 		aInfo = None
+		# reload modified whitelist files first (and invalidate cache if changed),
+		# otherwise a cached verdict would mask the new ignore list:
+		self._checkIgnoreIPsModified()
 		# cached ?
 		if self.__ignoreCache:
 			key, c = self.__ignoreCache

@@ -570,11 +570,35 @@ class Transmitter(TransmitterBase):
 		self.setGetTest("ignorecommand", "bin/ignore-command <ip>", jail=self.jailName)
 
 	def testJailIgnoreCache(self):
-		self.setGetTest("ignorecache", 
-			'key="<ip>",max-time=1d,max-count=9999', 
+		self.setGetTest("ignorecache",
+			'key="<ip>",max-time=1d,max-count=9999',
 			["<ip>", 9999, 24*60*60],
 			jail=self.jailName)
 		self.setGetTest("ignorecache", '', None, jail=self.jailName)
+
+	def testJailIgnoreIPInvalidatesCache(self):
+		# gh-ignorecache: cached ignore verdicts must not survive ignoreip changes
+		flt = self.server._Server__jails[self.jailName].filter
+		self.transm.proceed(
+			["set", self.jailName, "ignorecache", 'key="<ip>"'])
+		self.assertEqual(flt.ignoreCache, ["<ip>", 100, 5*60])
+		ip = "198.51.100.42"
+		# prime the cache with a False verdict:
+		self.assertFalse(flt.inIgnoreIPList(ip))
+		self.assertEqual(flt._ignoreCacheSize, 1)
+		# addignoreip command must take effect immediately:
+		self.assertEqual(
+			self.transm.proceed(["set", self.jailName, "addignoreip", ip]),
+			(0, [ip]))
+		self.assertTrue(flt.inIgnoreIPList(ip))
+		# cache parameters survive the invalidation, entries don't:
+		self.assertEqual(flt.ignoreCache, ["<ip>", 100, 5*60])
+		self.assertEqual(flt._ignoreCacheSize, 0)
+		# delignoreip command must take effect immediately:
+		self.assertEqual(
+			self.transm.proceed(["set", self.jailName, "delignoreip", ip]),
+			(0, []))
+		self.assertFalse(flt.inIgnoreIPList(ip))
 
 	def testJailPrefRegex(self):
 		self.setGetTest("prefregex", "^Test", jail=self.jailName)

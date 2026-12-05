@@ -662,6 +662,100 @@ class IgnoreIP(LogCaptureTestCase):
 			else:
 				self.assertNotLogged("returned successfully")
 
+	def testIgnoreCacheInvalidation(self):
+		# cached verdicts must be invalidated as soon as the ignore list changes
+		self.filter.ignoreCache = {"key":"<ip>"}
+		ip = "192.0.2.11"
+		# not ignored yet, the False verdict gets cached:
+		self.assertFalse(self.filter.inIgnoreIPList(ip))
+		self.assertEqual(self.filter._ignoreCacheSize, 1)
+		# addignoreip must take effect immediately (despite the cached verdict):
+		self.filter.addIgnoreIP(ip)
+		self.assertTrue(self.filter.inIgnoreIPList(ip))
+		# the cache itself (key template, max-count/max-time) is retained,
+		# only the stale cached verdicts were dropped:
+		self.assertEqual(self.filter.ignoreCache, ["<ip>", 100, 5*60])
+		self.assertEqual(self.filter._ignoreCacheSize, 0)
+		# delignoreip must take effect immediately as well (False is cached again):
+		self.filter.delIgnoreIP(ip)
+		self.assertFalse(self.filter.inIgnoreIPList(ip))
+		self.assertEqual(self.filter._ignoreCacheSize, 1)
+		# clearing the whole ignore list invalidates the cache too:
+		self.filter.addIgnoreIP(ip)
+		self.assertTrue(self.filter.inIgnoreIPList(ip))
+		self.filter.delIgnoreIP()
+		self.assertFalse(self.filter.inIgnoreIPList(ip))
+
+	def testIgnoreCacheInvalidationSubnet(self):
+		# same for non-single entries (subnets/DNS stored in ignore list);
+		# positive verdicts of subnet/file matches are cached (unlike the
+		# single-IP set lookup), so the stale True verdict must be dropped:
+		self.filter.ignoreCache = {"key":"<ip>"}
+		ip = "192.0.2.7"
+		self.assertFalse(self.filter.inIgnoreIPList(ip))
+		self.assertEqual(self.filter._ignoreCacheSize, 1)
+		self.filter.addIgnoreIP("192.0.2.0/29")
+		self.assertTrue(self.filter.inIgnoreIPList(ip))
+		self.assertEqual(self.filter._ignoreCacheSize, 1)
+		self.filter.delIgnoreIP("192.0.2.0/29")
+		self.assertFalse(self.filter.inIgnoreIPList(ip))
+		self.assertEqual(self.filter._ignoreCacheSize, 1)
+
+	def testIgnoreCacheInvalidationFile(self):
+		# changes of a whitelist file must take effect immediately, even if the
+		# verdict of the IP was already cached (previously the cache short-circuited
+		# the on-demand reload of the file set):
+		fname = tempfile.mktemp(prefix='tmp_fail2ban', suffix='.ips')
+		f = open(fname, 'wb')
+		try:
+			f.write(b"192.0.2.200\n")
+			f.flush()
+			self.filter.ignoreCache = {"key":"<ip>"}
+			self.filter.addIgnoreIP('file://' + fname)
+			# prime the cache with a True (whitelisted) and a False verdict:
+			self.assertTrue(self.filter.inIgnoreIPList("192.0.2.200"))
+			self.assertFalse(self.filter.inIgnoreIPList("192.0.2.201"))
+			self.assertEqual(self.filter._ignoreCacheSize, 2)
+			# rewrite the whitelist: .200 removed, .201/.202 added:
+			f.seek(0); f.truncate()
+			f.write(b"192.0.2.201 192.0.2.202\n")
+			f.flush()
+			# simulate the latency-gated stat check observing the modification,
+			# then verify the filter reloads the set and drops the stale verdicts
+			# on the very next lookup:
+			ips = self.filter.getIgnoreIP()[0]
+			st = os.stat(fname)
+			ips._nextCheck = 0
+			ips._fileStats = (st.st_mtime - 10, st.st_ino, st.st_size - 1)
+			self.assertFalse(self.filter.inIgnoreIPList("192.0.2.200"))
+			self.assertTrue(self.filter.inIgnoreIPList("192.0.2.201"))
+			# cache was invalidated by the reload and populated with new verdicts:
+			self.assertEqual(self.filter._ignoreCacheSize, 2)
+		finally:
+			_killfile(f, fname)
+
+	def testIgnoreCacheInvalidationFileNoCache(self):
+		# without ignorecache the reloaded whitelist file must be honored as well
+		# (the up-front modification check must not disturb the no-cache path):
+		fname = tempfile.mktemp(prefix='tmp_fail2ban', suffix='.ips')
+		f = open(fname, 'wb')
+		try:
+			f.write(b"192.0.2.200\n")
+			f.flush()
+			self.filter.addIgnoreIP('file://' + fname)
+			self.assertTrue(self.filter.inIgnoreIPList("192.0.2.200"))
+			f.seek(0); f.truncate()
+			f.write(b"192.0.2.201\n")
+			f.flush()
+			ips = self.filter.getIgnoreIP()[0]
+			st = os.stat(fname)
+			ips._nextCheck = 0
+			ips._fileStats = (st.st_mtime - 10, st.st_ino, st.st_size - 1)
+			self.assertFalse(self.filter.inIgnoreIPList("192.0.2.200"))
+			self.assertTrue(self.filter.inIgnoreIPList("192.0.2.201"))
+		finally:
+			_killfile(f, fname)
+
 	def testIgnoreCauseOK(self):
 		ip = "145.239.69.22"
 		for ignore_source in ["dns", "ip", "command"]:
