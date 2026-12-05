@@ -28,6 +28,7 @@ import logging
 import os
 import sys
 import time
+from threading import RLock
 try:
 	from collections.abc import Mapping
 except ImportError:
@@ -35,6 +36,7 @@ except ImportError:
 from collections import OrderedDict
 
 from .banmanager import BanManager, BanTicket
+from .ticket import ActionStatus
 from .ipdns import IPAddr
 from .jailthread import JailThread
 from .action import ActionBase, CommandAction, CallingMap
@@ -88,6 +90,15 @@ class Actions(JailThread, Mapping):
 		self.banPrecedence = 10
 		## Max count of outdated tickets to unban per each __checkUnBan operation:
 		self.unbanMaxCount = self.banPrecedence * 2
+		## Per-action delivery tracking: the per-ticket ActionStatus holds the
+		## state of every action dispatch; additionally keep tickets whose
+		## unban delivery still has failed actions (they were already removed
+		## from the ban manager by the expiry/removal flow) for later re-dispatch:
+		self.__actionStatusLock = RLock()
+		self.__pendingUnBan = OrderedDict()
+		## Minimum interval (seconds) between automatic failed-action retry sweeps:
+		self.actionRetryInterval = 3
+		self.__lastActionRetryTM = 0
 
 	@staticmethod
 	def _load_python_module(pythonModule):
@@ -291,6 +302,16 @@ class Actions(JailThread, Mapping):
 			self._jail.database.delBan(self._jail, ip)
 		# Find the ticket with the IP.
 		ticket = self.banManager.getTicketByID(ip)
+		if ticket is None:
+			# A previous unban may have failed and the ticket was detached
+			# from the ban manager but is kept for re-dispatch of its actions:
+			with self.__actionStatusLock:
+				ticket = self.__pendingUnBan.get(ip)
+				if ticket is None and not isinstance(ip, IPAddr):
+					try:
+						ticket = self.__pendingUnBan.get(IPAddr(ip))
+					except Exception:
+						ticket = None
 		if ticket is not None:
 			# Unban the IP.
 			self.__unBan(ticket)
@@ -368,6 +389,8 @@ class Actions(JailThread, Mapping):
 						bancnt *= 2
 						logSys.log(5, "Actions: check-unban %s, bancnt %s, max: %s", bancnt if bancnt and bancnt < self.unbanMaxCount else self.unbanMaxCount, bancnt, self.unbanMaxCount)
 						self.__checkUnBan(bancnt if bancnt and bancnt < self.unbanMaxCount else self.unbanMaxCount)
+						# re-dispatch actions whose last delivery failed (throttled):
+						self.__checkActionRetry()
 					cnt = 0
 			except Exception as e: # pragma: no cover
 				logSys.error("[%s] unhandled error in actions thread: %s",
@@ -517,22 +540,19 @@ class Actions(JailThread, Mapping):
 					Observers.Main.add('banFound', bTicket, self._jail, btime)
 				logSys.notice("[%s] %sBan %s", self._jail.name, ('' if not bTicket.restored else 'Restore '), ip)
 				# do actions :
-				for name, action in self._actions.items():
-					try:
-						if bTicket.restored and getattr(action, 'norestored', False):
-							continue
-						if not aInfo.immutable: aInfo.reset()
-						action.ban(aInfo)
-					except Exception as e:
-						logSys.error(
-							"Failed to execute ban jail '%s' action '%s' "
-							"info '%r': %s",
-							self._jail.name, name, aInfo, e,
-							exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+				if bTicket.restored:
+					# Recovery tickets are re-applied to the currently configured
+					# actions (existing restore semantics); start their ban phase
+					# from this action set so state of removed actions does not linger:
+					bTicket.actionStatus.reset(ActionStatus.BAN, self._actions.keys())
+				self.__dispatchBan(bTicket, aInfo)
 				# after all actions are processed set banned flag:
 				bTicket.banned = True
 				if self.banEpoch: # be sure tickets always have the same ban epoch (default 0):
 					bTicket.banEpoch = self.banEpoch
+				# persist per-action delivery state - a ban row in the database
+				# must not be read as "every backend applied the ban":
+				self.__syncActionStates(bTicket, ActionStatus.BAN)
 			else:
 				if reason.get('expired', 0):
 					logSys.info('[%s] Ignore %s, expired bantime', self._jail.name, ip)
@@ -564,6 +584,10 @@ class Actions(JailThread, Mapping):
 							(name, action) for name, action in self._actions.items()
 								if action.banEpoch > bTicket.banEpoch)
 						cnt += self.__reBan(bTicket, actions=rebanacts)
+					# a subsequent check of an already banned ticket is also a
+					# chance to re-dispatch actions whose last delivery failed
+					# (only failed/pending actions are touched):
+					self.__checkActionRetry()
 				else: # pragma: no cover - unexpected: ticket is not banned for some reasons - reban using all actions:
 					cnt += self.__reBan(bTicket)
 			# add ban to database moved to observer (should previously check not already banned 
@@ -577,7 +601,10 @@ class Actions(JailThread, Mapping):
 		"""Repeat bans for the ticket.
 
 		Executes the actions in order to reban the host given in the
-		ticket.
+		ticket. Per-action delivery state is recorded on the ticket so a
+		failed reban (or actions left pending after an aborted round) can
+		be re-dispatched by :meth:`retryFailedActions` without touching
+		actions that already succeeded.
 
 		Parameters
 		----------
@@ -589,23 +616,223 @@ class Actions(JailThread, Mapping):
 		aInfo = self._getActionInfo(ticket)
 		if log:
 			logSys.notice("[%s] Reban %s%s", self._jail.name, ip, (', action %r' % list(actions.keys())[0] if len(actions) == 1 else ''))
+		# a reban round (e.g. after a ban epoch change) re-confirms the
+		# delivery state of every selected action:
+		ticket.actionStatus.begin(ActionStatus.BAN, actions.keys())
 		for name, action in actions.items():
 			try:
 				logSys.debug("[%s] action %r: reban %s", self._jail.name, name, ip)
 				if not aInfo.immutable: aInfo.reset()
 				action.reban(aInfo)
 			except Exception as e:
+				ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.FAILED, e)
 				logSys.error(
 					"Failed to execute reban jail '%s' action '%s' "
 					"info '%r': %s",
 					self._jail.name, name, aInfo, e,
 					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+				self.__syncActionStates(ticket, ActionStatus.BAN)
+				# keep existing semantics: stop this reban round on first failure
+				# (the remaining selected actions stay pending and are retried):
 				return 0
+			else:
+				ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.SUCCESS)
 		# after all actions are processed set banned flag:
 		ticket.banned = True
 		if self.banEpoch: # be sure tickets always have the same ban epoch (default 0):
 			ticket.banEpoch = self.banEpoch
+		self.__syncActionStates(ticket, ActionStatus.BAN)
 		return 1
+
+	def __dispatchBan(self, ticket, aInfo, actions=None):
+		"""Execute the ban operation of all (or given) actions for a ticket.
+
+		Each action is dispatched independently: a failure of one action is
+		recorded in the ticket's :class:`ActionStatus` and logged, but does
+		not prevent the remaining actions from being executed (partial
+		success stays visible). Returns the list of action names that failed.
+		"""
+		if actions is None:
+			actions = self._actions
+		failed = []
+		for name, action in actions.items():
+			try:
+				if ticket.restored and getattr(action, 'norestored', False):
+					ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.SKIPPED)
+					continue
+				if not aInfo.immutable:
+					aInfo.reset()
+				action.ban(aInfo)
+			except Exception as e:
+				failed.append(name)
+				ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.FAILED, e)
+				logSys.error(
+					"Failed to execute ban jail '%s' action '%s' "
+					"info '%r': %s",
+					self._jail.name, name, aInfo, e,
+					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+			else:
+				ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.SUCCESS)
+		return failed
+
+	def __syncActionStates(self, ticket, phase):
+		"""Persist the current per-action delivery state of a ticket."""
+		db = self._jail.database
+		if db is None:
+			return
+		try:
+			states = dict((name, rec) for name, rec
+				in ticket.actionStatus.to_dict().get(phase, {}).items()
+				if name in self._actions)
+			if not states:
+				return
+			db.saveBanActionStates(self._jail, ticket.getID(), states, phase=phase)
+		except Exception as e:
+			logSys.error(
+				"Failed to persist action %s state for jail '%s' ip %s: %s",
+				phase, self._jail.name, ticket.getID(), e,
+				exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+
+	def getActionStatus(self, ip=None):
+		"""Return per-action delivery state for one IP or for all tracked tickets.
+
+		Parameters
+		----------
+		ip : str, IPAddr or None
+			If given, return the state dict (see
+			:meth:`ActionStatus.to_dict`) of that ticket or ``None`` when
+			the IP is not tracked. If ``None``, return an ordered mapping of
+			IP string -> state dict for every banned ticket and every ticket
+			with pending unban retries.
+		"""
+		if ip is not None:
+			ticket = self._getTrackedTicket(ip)
+			return ticket.actionStatus.to_dict() if ticket is not None else None
+		result = OrderedDict()
+		for ticket in list(self.banManager):
+			result[str(ticket.getID())] = ticket.actionStatus.to_dict()
+		with self.__actionStatusLock:
+			for fid, ticket in self.__pendingUnBan.items():
+				result.setdefault(str(fid), ticket.actionStatus.to_dict())
+		return result
+
+	def _getTrackedTicket(self, ip):
+		"""Find a tracked ticket in the ban manager or the pending-unban registry."""
+		ticket = self.banManager.getTicket(ip)
+		if ticket is not None:
+			return ticket
+		with self.__actionStatusLock:
+			ticket = self.__pendingUnBan.get(ip)
+			if ticket is not None:
+				return ticket
+			if not isinstance(ip, IPAddr):
+				try:
+					return self.__pendingUnBan.get(IPAddr(ip))
+				except Exception:
+					return None
+		return None
+
+	def retryFailedActions(self):
+		"""Re-dispatch actions whose last ban/unban delivery failed or is pending.
+
+		Only actions with state ``failed`` or ``pending`` are executed again;
+		actions already reported ``success`` (or intentionally skipped) are
+		never called again, so successful backends do not receive duplicate
+		ban/unban commands. The retry covers both ban tickets still in the
+		ban manager and tickets detached after a failed unban.
+
+		Returns
+		-------
+		int
+			Number of action dispatches attempted by this sweep.
+		"""
+		cnt = 0
+		cnt += self.__retryBanActions()
+		cnt += self.__retryUnBanActions()
+		return cnt
+
+	def __checkActionRetry(self):
+		"""Throttled :meth:`retryFailedActions` call for the actions main loop."""
+		now = MyTime.time()
+		if now < self.__lastActionRetryTM + self.actionRetryInterval:
+			return
+		self.__lastActionRetryTM = now
+		try:
+			self.retryFailedActions()
+		except Exception as e: # pragma: no cover - defensive, loop must survive
+			logSys.error("[%s] error during action status retry check: %s",
+				self._jail.name, e,
+				exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+
+	def __retryBanActions(self):
+		cnt = 0
+		# snapshot tickets - the ban manager may change concurrently:
+		for ticket in list(self.banManager):
+			try:
+				names = [name for name in ticket.actionStatus.todo_actions(ActionStatus.BAN)
+					if name in self._actions]
+				if not names:
+					continue
+				aInfo = self._getActionInfo(ticket)
+				for name in names:
+					action = self._actions[name]
+					try:
+						if ticket.restored and getattr(action, 'norestored', False):
+							ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.SKIPPED)
+							continue
+						if not aInfo.immutable:
+							aInfo.reset()
+						logSys.debug("[%s] action %r: retry ban %s",
+							self._jail.name, name, ticket.getID())
+						action.ban(aInfo)
+					except Exception as e:
+						ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.FAILED, e)
+						logSys.error(
+							"Failed to retry ban jail '%s' action '%s' "
+							"info '%r': %s",
+							self._jail.name, name, aInfo, e,
+							exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+					else:
+						ticket.actionStatus.mark(ActionStatus.BAN, name, ActionStatus.SUCCESS)
+						cnt += 1
+				self.__syncActionStates(ticket, ActionStatus.BAN)
+			except Exception as e: # pragma: no cover - defensive per ticket
+				logSys.error("[%s] retry ban failed for ticket %r: %s",
+					self._jail.name, ticket, e,
+					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+		return cnt
+
+	def __retryUnBanActions(self):
+		cnt = 0
+		with self.__actionStatusLock:
+			pending = list(self.__pendingUnBan.values())
+		for ticket in pending:
+			try:
+				names = [name for name in ticket.actionStatus.todo_actions(ActionStatus.UNBAN)
+					if name in self._actions]
+				if not names:
+					# the failing actions were removed (reload/stop) or are gone:
+					with self.__actionStatusLock:
+						self.__pendingUnBan.pop(ticket.getID(), None)
+					continue
+				cnt += len(names)
+				actions = OrderedDict((name, self._actions[name]) for name in names)
+				# __unBan records the new states and updates the pending registry:
+				self.__unBan(ticket, actions=actions, log="Retry Unban")
+			except Exception as e: # pragma: no cover - defensive per ticket
+				logSys.error("[%s] retry unban failed for ticket %r: %s",
+					self._jail.name, ticket, e,
+					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+		return cnt
+
+	def __trackUnBanResult(self, ticket, failed):
+		"""Remember tickets with failed unban actions for later re-dispatch."""
+		with self.__actionStatusLock:
+			fid = ticket.getID()
+			if failed:
+				self.__pendingUnBan[fid] = ticket
+			else:
+				self.__pendingUnBan.pop(fid, None)
 
 	def _prolongBan(self, ticket):
 		# prevent to prolong ticket that was removed in-between,
@@ -717,17 +944,26 @@ class Actions(JailThread, Mapping):
 		aInfo = self._getActionInfo(ticket)
 		if log:
 			logSys.notice("[%s] %s %s", self._jail.name, log, ip)
+		failed = []
 		for name, action in unbactions.items():
 			try:
 				logSys.debug("[%s] action %r: unban %s", self._jail.name, name, ip)
 				if not aInfo.immutable: aInfo.reset()
 				action.unban(aInfo)
 			except Exception as e:
+				failed.append(name)
+				ticket.actionStatus.mark(ActionStatus.UNBAN, name, ActionStatus.FAILED, e)
 				logSys.error(
 					"Failed to execute unban jail '%s' action '%s' "
 					"info '%r': %s",
 					self._jail.name, name, aInfo, e,
 					exc_info=logSys.getEffectiveLevel()<=logging.DEBUG)
+			else:
+				ticket.actionStatus.mark(ActionStatus.UNBAN, name, ActionStatus.SUCCESS)
+		# failed unbans are kept for the next retry sweep (the ticket may no
+		# longer be in the ban manager after expiry/removal):
+		self.__trackUnBanResult(ticket, failed)
+		return len(failed)
 
 	def status(self, flavor="basic"):
 		"""Status of current and total ban counts and current banned IP list.

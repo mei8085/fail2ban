@@ -308,6 +308,72 @@ class DatabaseTest(LogCaptureTestCase):
 		self.assertTrue(
 			isinstance(tickets[0], FailTicket))
 
+	def testBanActionStates(self):
+		# per-action delivery state is persisted separately from the ban row,
+		# so a ban with a failed backend action stays distinguishable:
+		self.testAddJail()
+		states = {
+			"iptables": {"status": "success", "attempts": 1, "error": None},
+			"cloudfw": {"status": "failed", "attempts": 2,
+				"error": "Error banning 127.0.0.1"},
+		}
+		self.db.saveBanActionStates(self.jail, "127.0.0.1", states, phase="ban")
+
+		rows = self.db.getBanActions(jail=self.jail, ip="127.0.0.1", phase="ban")
+		self.assertEqual(len(rows), 2)
+		byAction = dict((r["action"], r) for r in rows)
+		self.assertEqual(byAction["iptables"]["status"], "success")
+		self.assertEqual(byAction["iptables"]["attempts"], 1)
+		self.assertIsNone(byAction["iptables"]["error"])
+		self.assertEqual(byAction["cloudfw"]["status"], "failed")
+		self.assertEqual(byAction["cloudfw"]["attempts"], 2)
+		self.assertIn("Error banning", byAction["cloudfw"]["error"])
+
+		# nested shape is directly consumable by ActionStatus.update:
+		nested = self.db.getBanActionStates(self.jail, "127.0.0.1")
+		self.assertEqual(nested["ban"]["cloudfw"]["status"], "failed")
+
+		# upsert of a single action (e.g. after a successful retry):
+		self.db.setBanAction(self.jail, "127.0.0.1", "cloudfw", "success",
+			phase="ban", attempts=3)
+		rows = self.db.getBanActions(jail=self.jail, ip="127.0.0.1",
+			status="failed")
+		self.assertEqual(rows, [])
+		rows = self.db.getBanActions(jail=self.jail, ip="127.0.0.1",
+			phase="ban")
+		self.assertEqual(len(rows), 2)
+		byAction = dict((r["action"], r) for r in rows)
+		self.assertEqual(byAction["cloudfw"]["status"], "success")
+		self.assertEqual(byAction["cloudfw"]["attempts"], 3)
+
+		# unban phase is stored independently:
+		self.db.setBanAction(self.jail, "127.0.0.1", "cloudfw", "failed",
+			phase="unban", error="Error unbanning")
+		self.assertEqual(len(self.db.getBanActions(
+			jail=self.jail, ip="127.0.0.1", phase="unban")), 1)
+		self.assertEqual(len(self.db.getBanActions(
+			jail=self.jail, ip="127.0.0.1", phase="ban")), 2)
+
+		# deleting the ban removes its action state as well:
+		self.db.delBan(self.jail, "127.0.0.1")
+		self.assertEqual(self.db.getBanActions(jail=self.jail, ip="127.0.0.1"), [])
+
+	def testBanActionStatesReplaceAndPurge(self):
+		# a full state save replaces the previous phase records (removed
+		# actions do not linger), and purge removes orphaned state rows:
+		self.testAddJail()
+		self.db.saveBanActionStates(self.jail, "127.0.0.2", {
+			"oldact": {"status": "success", "attempts": 1, "error": None},
+		})
+		self.db.saveBanActionStates(self.jail, "127.0.0.2", {
+			"newact": {"status": "failed", "attempts": 1, "error": "boom"},
+		})
+		rows = self.db.getBanActions(jail=self.jail, ip="127.0.0.2")
+		self.assertEqual([r["action"] for r in rows], ["newact"])
+		# no matching bips row -> purge drops the orphan state:
+		self.db.purge()
+		self.assertEqual(self.db.getBanActions(jail=self.jail, ip="127.0.0.2"), [])
+
 	def testAddBanInvalidEncoded(self):
 		self.testAddJail()
 		# invalid + valid, invalid + valid unicode, invalid + valid dual converted (like in filter:readline by fallback) ...

@@ -111,7 +111,7 @@ class Fail2BanDb(object):
 	filename
 	purgeage
 	"""
-	__version__ = 4
+	__version__ = 5
 	# Note all SCRIPTS strings must end in ';' for py26 compatibility
 	_CREATE_SCRIPTS = (
 		 ('fail2banDb', "CREATE TABLE IF NOT EXISTS fail2banDb(version INTEGER);")
@@ -159,6 +159,21 @@ class Fail2BanDb(object):
 			");" \
 			"CREATE INDEX IF NOT EXISTS bips_timeofban ON bips(timeofban);" \
 			"CREATE INDEX IF NOT EXISTS bips_ip ON bips(ip);")
+		# per-action delivery state of bans/unbans (so a row in bans/bips
+		# no longer implies every configured backend applied the action):
+		,('banactions', "CREATE TABLE IF NOT EXISTS banactions(" \
+			"jail TEXT NOT NULL, " \
+			"ip TEXT NOT NULL, " \
+			"action TEXT NOT NULL, " \
+			"phase TEXT NOT NULL DEFAULT 'ban', " \
+			"status TEXT NOT NULL, " \
+			"attempts INTEGER NOT NULL DEFAULT 1, " \
+			"error TEXT, " \
+			"updated INTEGER NOT NULL, " \
+			"PRIMARY KEY(jail, ip, action, phase)" \
+			");" \
+			"CREATE INDEX IF NOT EXISTS banactions_jail_ip ON banactions(jail, ip);" \
+			"CREATE INDEX IF NOT EXISTS banactions_status ON banactions(status);")
 	)
 	_CREATE_TABS = dict(_CREATE_SCRIPTS)
 
@@ -383,6 +398,13 @@ class Fail2BanDb(object):
 							"INSERT OR REPLACE INTO bips(ip, jail, timeofban, bantime, bancount, data)"
 							"  SELECT ip, jail, timeofban, bantime, bancount, data FROM bans order by timeofban")
 
+			if version < 5:
+				# per-action delivery state tracking (new table, no data conversion):
+				cur.executescript("BEGIN TRANSACTION;"
+							"%s;\n"
+							"UPDATE fail2banDb SET version = 5;"
+							"COMMIT;" % Fail2BanDb._CREATE_TABS['banactions'])
+
 			cur.execute("SELECT version FROM fail2banDb LIMIT 1")
 			return cur.fetchone()[0]
 		except Exception as e:
@@ -603,6 +625,134 @@ class Fail2BanDb(object):
 				data))
 
 	@commitandrollback
+	def setBanAction(self, cur, jail, ip, action, status, phase="ban",
+			attempts=1, error=None):
+		"""Record (upsert) the delivery state of a single action.
+
+		This is the persistent counterpart of the per-action status kept on
+		the ticket: a ``bans``/``bips`` row only says a ban was decided,
+		while a ``banactions`` row tells whether the particular action
+		(backend) actually applied it.
+
+		Parameters
+		----------
+		jail : Jail
+			Jail in which the ban has occurred.
+		ip : str or IPAddr
+			Banned IP address.
+		action : str
+			Name of the action (backend).
+		status : str
+			One of the ``ActionStatus`` state constants.
+		phase : str
+			Operation phase: ``"ban"`` (default) or ``"unban"``.
+		attempts : int
+			Number of dispatch attempts so far.
+		error : str, optional
+			Last error message, if the dispatch failed.
+		"""
+		cur.execute(
+			"INSERT OR REPLACE INTO banactions("
+			"jail, ip, action, phase, status, attempts, error, updated"
+			") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+			(jail.name, str(ip), action, phase, status, int(attempts),
+				(str(error) if error is not None else None), int(MyTime.time())))
+
+	@commitandrollback
+	def saveBanActionStates(self, cur, jail, ip, states, phase="ban"):
+		"""Replace all per-action states of one ticket/phase.
+
+		Parameters
+		----------
+		states : dict
+			Mapping of action name to a state record as produced by
+			``ActionStatus.to_dict()`` (``{"status", "attempts", "error"}``),
+			or directly to a status string.
+		phase : str
+			Operation phase (``"ban"`` or ``"unban"``).
+		"""
+		ip = str(ip)
+		cur.execute(
+			"DELETE FROM banactions WHERE jail=? AND ip=? AND phase=?",
+			(jail.name, ip, phase))
+		now = int(MyTime.time())
+		for action, rec in states.items():
+			if isinstance(rec, dict):
+				status = rec.get('status')
+				attempts = rec.get('attempts', 1)
+				error = rec.get('error')
+			else:
+				status, attempts, error = rec, 1, None
+			cur.execute(
+				"INSERT OR REPLACE INTO banactions("
+				"jail, ip, action, phase, status, attempts, error, updated"
+				") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+				(jail.name, ip, action, phase, status, int(attempts),
+					(str(error) if error is not None else None), now))
+
+	def getBanActions(self, jail=None, ip=None, phase=None, status=None):
+		"""Get per-action delivery records from the database.
+
+		Parameters
+		----------
+		jail : Jail, optional
+			Restrict to this jail.
+		ip : str or IPAddr, optional
+			Restrict to this IP.
+		phase : str, optional
+			Restrict to an operation phase (``"ban"``/``"unban"``).
+		status : str, optional
+			Restrict to records with this delivery status.
+
+		Returns
+		-------
+		list
+			List of dicts with keys ``jail, ip, action, phase, status,
+			attempts, error, updated``.
+		"""
+		query = ("SELECT jail, ip, action, phase, status, attempts, error, updated "
+			"FROM banactions WHERE 1")
+		queryArgs = []
+		if jail is not None:
+			query += " AND jail=?"
+			queryArgs.append(jail.name)
+		if ip is not None:
+			query += " AND ip=?"
+			queryArgs.append(str(ip))
+		if phase is not None:
+			query += " AND phase=?"
+			queryArgs.append(phase)
+		if status is not None:
+			query += " AND status=?"
+			queryArgs.append(status)
+		query += " ORDER BY jail, ip, phase, action"
+		cur = self._db.cursor()
+		try:
+			with self._lock:
+				rows = list(cur.execute(query, queryArgs))
+			cols = ("jail", "ip", "action", "phase", "status",
+				"attempts", "error", "updated")
+			return [dict(zip(cols, row)) for row in rows]
+		finally:
+			cur.close()
+
+	def getBanActionStates(self, jail, ip):
+		"""Get the action status of one ban as nested ``{phase: {action: rec}}``.
+
+		The shape matches :meth:`ActionStatus.update`, so a restored ticket
+		can hydrate its tracker directly.
+		"""
+		result = {}
+		for rec in self.getBanActions(jail=jail, ip=ip):
+			phase = result.setdefault(rec["phase"], {})
+			phase[rec["action"]] = {
+				"status": rec["status"],
+				"attempts": rec["attempts"],
+				"error": rec["error"],
+			}
+		return result
+
+	@commitandrollback
 	def delBan(self, cur, jail, *args):
 		"""Delete a single or multiple tickets from the database.
 
@@ -615,18 +765,22 @@ class Fail2BanDb(object):
 		"""
 		query1 = "DELETE FROM bips WHERE jail = ?"
 		query2 = "DELETE FROM bans WHERE jail = ?"
+		query3 = "DELETE FROM banactions WHERE jail = ?"
 		queryArgs = [jail.name];
 		if not len(args):
 			cur.execute(query1, queryArgs);
 			cur.execute(query2, queryArgs);
+			cur.execute(query3, queryArgs);
 			return
 		query1 += " AND ip = ?"
 		query2 += " AND ip = ?"
+		query3 += " AND ip = ?"
 		queryArgs.append('');
 		for ip in args:
 			queryArgs[1] = str(ip);
 			cur.execute(query1, queryArgs);
 			cur.execute(query2, queryArgs);
+			cur.execute(query3, queryArgs);
 
 	@commitandrollback
 	def _getBans(self, cur, jail=None, bantime=None, ip=None):
@@ -886,5 +1040,10 @@ class Fail2BanDb(object):
 			"DELETE FROM bans WHERE timeofban < ?",
 			(MyTime.time() - self._purgeAge, ))
 		self._purge_bips(cur)
+		# drop per-action state of bans no longer present in the current table:
+		cur.execute(
+			"DELETE FROM banactions WHERE NOT EXISTS ("
+			"SELECT 1 FROM bips WHERE bips.jail = banactions.jail "
+			"AND bips.ip = banactions.ip)")
 		self._cleanjails(cur)
 

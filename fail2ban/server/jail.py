@@ -301,6 +301,15 @@ class Jail(object):
 					try:
 						# mark ticked was restored from database - does not put it again into db:
 						ticket.restored = True
+						# restore the per-action delivery state persisted with the
+						# ban, so the recovery ticket keeps its own action status
+						# (it is re-applied to actions afterwards and refreshed):
+						if self.database is not None:
+							try:
+								ticket.actionStatus.update(
+									self.database.getBanActionStates(self, ticket.getID()))
+							except Exception as e: # pragma: no cover
+								logSys.debug('Restore action status failed: %s', e)
 						#logSys.debug('restored ticket: %s', ticket)
 						if self.filter._inIgnoreIPList(ticket.getID(), ticket): continue
 						# correct start time / ban time (by the same end of ban):

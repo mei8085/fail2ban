@@ -28,10 +28,11 @@ import time
 import os
 import tempfile
 
-from ..server.ticket import FailTicket
+from ..server.ticket import FailTicket, ActionStatus
 from ..server.utils import Utils
 from .dummyjail import DummyJail
 from .utils import LogCaptureTestCase, with_alt_time, with_tmpdir, MyTime
+from .databasetestcase import Fail2BanDb
 
 TEST_FILES_DIR = os.path.join(os.path.dirname(__file__), "files")
 
@@ -645,3 +646,251 @@ class ExecuteActions(LogCaptureTestCase):
 		self.assertLogged(
 			'Failed to execute reban',
 			'Error banning 192.0.2.1', all=True)
+
+	def _mockAction(self, name, fail_ban=False, fail_unban=False):
+		"""Add an action whose ban/unban are call-recording doubles.
+
+		The returned ``state`` dict allows toggling the failure behaviour
+		between the initial dispatch and a later retry.
+		"""
+		self.__actions.add(name)
+		act = self.__actions[name]
+		calls = {"ban": 0, "unban": 0}
+		state = {"fail_ban": fail_ban, "fail_unban": fail_unban}
+
+		def ban(aInfo):
+			calls["ban"] += 1
+			if state["fail_ban"]:
+				raise RuntimeError("mock ban failure: %s" % name)
+
+		def unban(aInfo):
+			calls["unban"] += 1
+			if state["fail_unban"]:
+				raise RuntimeError("mock unban failure: %s" % name)
+
+		act.ban = ban
+		act.unban = unban
+		return act, calls, state
+
+	def testActionStatusPartialSuccessAndRetryFailedOnly(self):
+		# one backend succeeds, another fails: the ticket stays banned in the
+		# manager but the per-action state must show the partial failure, and
+		# a retry must re-dispatch only the failed action (never the ok one):
+		_, okCalls, _ = self._mockAction("ok")
+		_, badCalls, badState = self._mockAction("bad", fail_ban=True)
+
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.10"), 1)
+		ticket = self.__actions.banManager.getTicket("192.0.2.10")
+		banState = ticket.actionStatus.to_dict()["ban"]
+		self.assertEqual(banState["ok"]["status"], ActionStatus.SUCCESS)
+		self.assertEqual(banState["bad"]["status"], ActionStatus.FAILED)
+		self.assertIn("mock ban failure", banState["bad"]["error"])
+		self.assertEqual(ticket.actionStatus.summary(ActionStatus.BAN), "partial")
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 1))
+		self.assertLogged("Failed to execute ban jail 'DummyJail' action 'bad'")
+
+		# backend recovered - the retry sweep补发 the failed action only:
+		badState["fail_ban"] = False
+		self.assertEqual(self.__actions.retryFailedActions(), 1)
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 2))
+		banState = ticket.actionStatus.to_dict()["ban"]
+		self.assertEqual(banState["bad"]["status"], ActionStatus.SUCCESS)
+		self.assertEqual(banState["bad"]["attempts"], 2)
+		self.assertEqual(banState["ok"]["status"], ActionStatus.SUCCESS)
+		self.assertEqual(ticket.actionStatus.summary(ActionStatus.BAN), "success")
+
+		# no pending/failed action left - further sweeps dispatch nothing:
+		self.assertEqual(self.__actions.retryFailedActions(), 0)
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 2))
+		self.assertEqual(
+			self.__actions.getActionStatus("192.0.2.10")["ban"]["bad"]["status"],
+			"success")
+
+	def testFailedActionRetriedOnSubsequentBanCheck(self):
+		# a later failure for the same already banned IP runs the throttled
+		# retry check and补发 the still-failing action:
+		_, okCalls, _ = self._mockAction("ok")
+		_, badCalls, badState = self._mockAction("bad", fail_ban=True)
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.11"), 1)
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 1))
+
+		badState["fail_ban"] = False
+		self.__actions._Actions__lastActionRetryTM = 0
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.11"), 0)
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 2))
+		self.assertEqual(
+			self.__actions.getActionStatus("192.0.2.11")["ban"]["bad"]["status"],
+			ActionStatus.SUCCESS)
+
+	def testUnbanStatusTrackedAndRetriedIndependently(self):
+		# ban and unban phases keep各自状态: a failed unban is tracked on its
+		# own and retried without re-calling actions whose unban already worked:
+		_, okCalls, _ = self._mockAction("ok")
+		_, badCalls, badState = self._mockAction("bad", fail_unban=True)
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.12"), 1)
+		self.assertEqual((okCalls["ban"], badCalls["ban"]), (1, 1))
+
+		self.assertEqual(self.__actions.removeBannedIP("192.0.2.12"), 1)
+		self.assertEqual((okCalls["unban"], badCalls["unban"]), (1, 1))
+		ticket = self.__actions._getTrackedTicket("192.0.2.12")
+		self.assertIsNotNone(ticket)
+		# the earlier ban state is untouched by the unban failure:
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.BAN, "bad"),
+			ActionStatus.SUCCESS)
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.UNBAN, "ok"),
+			ActionStatus.SUCCESS)
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.UNBAN, "bad"),
+			ActionStatus.FAILED)
+		self.assertIn("192.0.2.12", self.__actions.getActionStatus())
+		self.assertLogged("Failed to execute unban jail 'DummyJail' action 'bad'")
+
+		badState["fail_unban"] = False
+		self.assertEqual(self.__actions.retryFailedActions(), 1)
+		self.assertEqual((okCalls["unban"], badCalls["unban"]), (1, 2))
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.UNBAN, "bad"),
+			ActionStatus.SUCCESS)
+		# the detached ticket left the pending-unban registry:
+		self.assertIsNone(self.__actions._getTrackedTicket("192.0.2.12"))
+		self.assertEqual(self.__actions.retryFailedActions(), 0)
+		self.assertEqual((okCalls["unban"], badCalls["unban"]), (1, 2))
+
+	@with_tmpdir
+	def testActionStatusPersistedAndRestored(self, tmp):
+		# per-action state is in the database and a restarted recovery ticket
+		# hydrates it, then the restore dispatch refreshes the state:
+		dbfile = os.path.join(tmp, "f2b-action-status.db")
+		db1 = Fail2BanDb(dbfile)
+		try:
+			self.__jail.database = db1
+			db1.addJail(self.__jail)
+			self._mockAction("ok")
+			_, badCalls, badState = self._mockAction("bad", fail_ban=True)
+			stime = MyTime.time()
+			self.assertEqual(self.__actions.addBannedIP("192.0.2.20"), 1)
+			# in the daemon the observer writes the ban row; emulate that:
+			ban = FailTicket("192.0.2.20", int(stime))
+			ban.setBanTime(600)
+			db1.addBan(self.__jail, ban)
+			rows = db1.getBanActions(jail=self.__jail, ip="192.0.2.20")
+			self.assertEqual(sorted(r["action"] for r in rows), ["bad", "ok"])
+			states = dict((r["action"], r["status"]) for r in rows)
+			self.assertEqual(states["bad"], ActionStatus.FAILED)
+			self.assertEqual(states["ok"], ActionStatus.SUCCESS)
+			self.assertGreaterEqual(badCalls["ban"], 1)
+		finally:
+			db1.close()
+
+		# simulate a restart with the same persistent database:
+		db2 = Fail2BanDb(dbfile)
+		jail2 = DummyJail(backend="polling")
+		try:
+			jail2.database = db2
+			db2.addJail(jail2)
+			jail2.restoreCurrentBans()
+			self.assertEqual(len(jail2.queue), 1)
+			restored = jail2.queue[0]
+			self.assertTrue(restored.restored)
+			# the recovery ticket keeps the persisted per-action state:
+			self.assertEqual(
+				restored.actionStatus.status(ActionStatus.BAN, "bad"),
+				ActionStatus.FAILED)
+			self.assertEqual(
+				restored.actionStatus.status(ActionStatus.BAN, "ok"),
+				ActionStatus.SUCCESS)
+			# restored tickets are re-applied to the current actions (existing
+			# restore semantics); both are healthy now and state is refreshed:
+			jail2.actions.add("ok")
+			jail2.actions.add("bad")
+			for name in ("ok", "bad"):
+				jail2.actions[name].ban = lambda aInfo: None
+			self.assertEqual(jail2.actions._Actions__checkBan(), 1)
+			states = db2.getBanActionStates(jail2, "192.0.2.20")[ActionStatus.BAN]
+			self.assertEqual(states["ok"]["status"], ActionStatus.SUCCESS)
+			self.assertEqual(states["bad"]["status"], ActionStatus.SUCCESS)
+		finally:
+			db2.close()
+
+	def testActionRetrySweepRunsInActionsThread(self):
+		# the main actions loop periodically补发 failed actions without
+		# re-calling the already successful one:
+		self.__actions.actionRetryInterval = 0.05
+		_, okCalls, _ = self._mockAction("ok")
+		_, badCalls, badState = self._mockAction("bad", fail_ban=True)
+		self.__actions.start()
+		try:
+			self.assertEqual(self.__actions.addBannedIP("192.0.2.30"), 1)
+			self.assertLogged(
+				"Failed to execute ban jail 'DummyJail' action 'bad'", wait=True)
+			badState["fail_ban"] = False
+			self.assertTrue(Utils.wait_for(
+				lambda: badCalls["ban"] >= 2 and okCalls["ban"] == 1, 10))
+			self.assertTrue(Utils.wait_for(
+				lambda: self.__actions.getActionStatus("192.0.2.30")
+					["ban"]["bad"]["status"] == ActionStatus.SUCCESS, 10))
+		finally:
+			self.__actions.stop()
+			self.__actions.join()
+
+	def testEpochRebanStillTracksActionStatus(self):
+		# banEpoch invalidation must still select and reban the affected
+		# actions; the new round is recorded in the same status tracker:
+		self.defaultAction()
+		act = self.__actions["ip"]
+		calls = []
+		orig_ban = act.ban
+		orig_reban = act.reban
+
+		def countingBan(aInfo, *args):
+			calls.append("ban")
+			return orig_ban(aInfo, *args)
+
+		def countingReban(aInfo):
+			calls.append("reban")
+			return orig_reban(aInfo)
+
+		act.ban = countingBan
+		act.reban = countingReban
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.40"), 1)
+		self.assertEqual(calls, ["ban"])
+		ticket = self.__actions.banManager.getTicket("192.0.2.40")
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.BAN, "ip"),
+			ActionStatus.SUCCESS)
+
+		# invalidate the epoch of this action (as an invariant repair would):
+		act.invalidateBanEpoch()
+		self.assertEqual(self.__actions.banEpoch, 1)
+		self.assertEqual(act.banEpoch, 1)
+		# the epoch mismatch triggers one successful reban (counted as banned):
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.40"), 1)
+		self.assertIn("reban", calls)
+		self.assertEqual(ticket.banEpoch, 1)
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.BAN, "ip"),
+			ActionStatus.SUCCESS)
+		# another check with matching epoch must not reban again:
+		calls.clear()
+		self.__actions._Actions__lastActionRetryTM = 0
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.40"), 0)
+		self.assertNotIn("reban", calls)
+
+	def testShellActionFailureRecoversOnRetry(self):
+		# a real CommandAction whose actionban exits non-zero is tracked as
+		# failed; after the command is fixed the retry sweep executes the
+		# ban command once more and the action reaches success:
+		act = self.defaultAction()
+		act.actionban = "exit 1"
+		self.assertEqual(self.__actions.addBannedIP("192.0.2.50"), 1)
+		ticket = self.__actions.banManager.getTicket("192.0.2.50")
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.BAN, "ip"),
+			ActionStatus.FAILED)
+		self.assertLogged("Failed to execute ban", "Error banning 192.0.2.50",
+			all=True)
+
+		self.pruneLog("[test-phase] backend recovered")
+		act.actionban = "echo recovered-ban <ip>"
+		self.assertEqual(self.__actions.retryFailedActions(), 1)
+		self.assertLogged("stdout: %r" % "recovered-ban 192.0.2.50")
+		self.assertEqual(ticket.actionStatus.status(ActionStatus.BAN, "ip"),
+			ActionStatus.SUCCESS)
+		# no failed/pending action remains:
+		self.assertEqual(self.__actions.retryFailedActions(), 0)
+		self.assertNotLogged("Failed to retry ban")

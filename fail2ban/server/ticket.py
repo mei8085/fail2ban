@@ -32,8 +32,187 @@ from .mytime import MyTime
 logSys = getLogger(__name__)
 
 
+class ActionStatus(object):
+	"""Per-action delivery state of a ticket for one operation phase.
+
+	A phase is either ``ban`` or ``unban``.  For every action participating
+	in the phase the outcome of the last dispatch is recorded as one of
+	:data:`PENDING`, :data:`SUCCESS`, :data:`FAILED` or :data:`SKIPPED`,
+	together with the number of attempts and the last error message.
+
+	The tracker is the single source of truth used by the actions thread to
+	re-dispatch only actions which have not succeeded yet; actions already
+	reported as successful are never sent again (neither for a ban nor for
+	an unban).  It is JSON-serializable (see :meth:`to_dict`) so the state
+	can be persisted in the database and restored together with a ticket
+	after a restart.
+	"""
+
+	## operation phases (kept separate so a partial ban never masks an
+	## independent unban state and vice versa):
+	BAN = 'ban'
+	UNBAN = 'unban'
+	PHASES = (BAN, UNBAN)
+
+	## delivery states:
+	PENDING = 'pending'	# dispatch not (yet) completed in the current round
+	SUCCESS = 'success'	# last dispatch completed without an error
+	FAILED = 'failed'		# last dispatch raised or the action command failed
+	SKIPPED = 'skipped'	# dispatch intentionally not performed (e.g. norestored)
+
+	__slots__ = ('_state', '_attempts', '_error')
+
+	def __init__(self, data=None):
+		# {phase: {action: state string}}
+		self._state = dict((phase, {}) for phase in self.PHASES)
+		# {phase: {action: number of completed dispatch attempts}}
+		self._attempts = dict((phase, {}) for phase in self.PHASES)
+		# {phase: {action: last error message}}
+		self._error = dict((phase, {}) for phase in self.PHASES)
+		if data:
+			self.update(data)
+
+	def _checkPhase(self, phase):
+		if phase not in self.PHASES:
+			raise ValueError("unknown action phase %r" % (phase,))
+		return phase
+
+	def mark(self, phase, action, state, error=None):
+		"""Record the outcome of one dispatch attempt of `action` in `phase`."""
+		self._checkPhase(phase)
+		self._state[phase][action] = state
+		if state in (self.SUCCESS, self.FAILED):
+			self._attempts[phase][action] = self._attempts[phase].get(action, 0) + 1
+		if error is not None:
+			self._error[phase][action] = str(error)
+		elif state == self.SUCCESS:
+			self._error[phase].pop(action, None)
+
+	def begin(self, phase, actions):
+		"""Mark the given actions as pending before a (re-)dispatch round.
+
+		This is used for a re-ban round (e.g. after a ban epoch change): the
+		selected actions must be re-confirmed even if their previous state was
+		success.  Attempt counters and errors are retained.
+		"""
+		self._checkPhase(phase)
+		for action in actions:
+			self._state[phase][action] = self.PENDING
+			self._error[phase].pop(action, None)
+
+	def reset(self, phase, actions=()):
+		"""Replace the whole phase state with pending records for `actions`.
+
+		Used when a recovery (restored) ticket is re-applied to the current
+		set of actions, so state of actions removed since the ban was
+		originally persisted does not linger.
+		"""
+		self._checkPhase(phase)
+		self._state[phase] = dict((action, self.PENDING) for action in actions)
+		self._attempts[phase] = dict((action, 0) for action in actions)
+		self._error[phase] = {}
+		return self
+
+	def get(self, phase, action):
+		"""Return the state record of one action or ``None`` if unknown."""
+		self._checkPhase(phase)
+		if self._state[phase].get(action) is None:
+			return None
+		return {
+			'status': self._state[phase][action],
+			'attempts': self._attempts[phase].get(action, 0),
+			'error': self._error[phase].get(action),
+		}
+
+	def status(self, phase, action):
+		"""Return just the state string of one action (or ``None``)."""
+		return self._state[self._checkPhase(phase)].get(action)
+
+	def actions(self, phase, states=None):
+		"""List action names of the phase, optionally filtered by state(s)."""
+		self._checkPhase(phase)
+		if states is None:
+			return list(self._state[phase])
+		if isinstance(states, str):
+			states = (states,)
+		states = set(states)
+		return [name for name, state in self._state[phase].items()
+			if state in states]
+
+	def succeeded_actions(self, phase):
+		return self.actions(phase, self.SUCCESS)
+
+	def failed_actions(self, phase):
+		return self.actions(phase, self.FAILED)
+
+	def pending_actions(self, phase):
+		return self.actions(phase, self.PENDING)
+
+	def todo_actions(self, phase):
+		"""Actions which still need a (re-)dispatch: failed or left pending."""
+		return self.actions(phase, (self.FAILED, self.PENDING))
+
+	def is_complete(self, phase, actions=None):
+		"""True if every given action (or every tracked action) is done.
+
+		Successful and intentionally skipped actions count as completed.
+		"""
+		self._checkPhase(phase)
+		if actions is None:
+			actions = self._state[phase]
+		for action in actions:
+			if self._state[phase].get(action) not in (self.SUCCESS, self.SKIPPED):
+				return False
+		return True
+
+	def summary(self, phase):
+		"""Aggregate delivery state of a phase.
+
+		Returns one of ``unknown`` (no action tracked), ``pending`` (all
+		actions pending), ``success`` (all succeeded or skipped), ``failed``
+		(all failed) or ``partial`` (mixed outcomes - the typical partial
+		success case).
+		"""
+		self._checkPhase(phase)
+		states = list(self._state[phase].values())
+		if not states:
+			return 'unknown'
+		if all(s in (self.SUCCESS, self.SKIPPED) for s in states):
+			return self.SUCCESS
+		if all(s == self.FAILED for s in states):
+			return self.FAILED
+		if all(s == self.PENDING for s in states):
+			return self.PENDING
+		return 'partial'
+
+	def to_dict(self):
+		"""Serialize the tracker to a JSON-safe nested dictionary."""
+		return dict((phase, dict((action, self.get(phase, action))
+			for action in self._state[phase])) for phase in self.PHASES)
+
+	def update(self, data):
+		"""Hydrate the tracker from :meth:`to_dict` output or DB records."""
+		if not data:
+			return self
+		for phase in self.PHASES:
+			phaseData = data.get(phase) or {}
+			for action, rec in phaseData.items():
+				if isinstance(rec, dict):
+					self._state[phase][action] = rec.get('status', self.PENDING)
+					self._attempts[phase][action] = int(rec.get('attempts') or 0)
+					err = rec.get('error')
+					if err is not None:
+						self._error[phase][action] = err
+				else:
+					self._state[phase][action] = rec
+		return self
+
+	def __repr__(self):
+		return "%s(%r)" % (self.__class__.__name__, self.to_dict())
+
+
 class Ticket(object):
-	__slots__ = ('_id', '_flags', '_banCount', '_banTime', '_time', '_data', '_retry', '_lastReset')
+	__slots__ = ('_id', '_flags', '_banCount', '_banTime', '_time', '_data', '_retry', '_lastReset', '_actionStatus')
 
 	MAX_TIME = 0X7FFFFFFFFFFF ;# 4461763-th year
 	
@@ -53,6 +232,8 @@ class Ticket(object):
 		self._banCount = 0;
 		self._banTime = None;
 		self._time = time if time is not None else MyTime.time()
+		## per-action delivery state for ban/unban phases:
+		self._actionStatus = ActionStatus()
 		self._data = {'matches': matches or [], 'failures': 0}
 		if data is not None:
 			for k,v in data.items():
@@ -220,6 +401,11 @@ class Ticket(object):
 	@banEpoch.setter
 	def banEpoch(self, value):
 		self._banEpoch = value
+
+	@property
+	def actionStatus(self):
+		"""The :class:`ActionStatus` tracker with per-action delivery state."""
+		return self._actionStatus
 
 
 class FailTicket(Ticket):

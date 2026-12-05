@@ -374,6 +374,18 @@ class BanManager:
 	##
 	# Gets the ticket for the specified ID (most of the time it is IP-address).
 	#
+	# Unlike getTicketByID this is a non-destructive lookup - the ticket stays
+	# in the ban list. Used by action status tracking and retry sweeps.
+	#
+	# @return the ticket or None.
+
+	def getTicket(self, fid):
+		with self.__lock:
+			return self.__banList.get(fid)
+
+	##
+	# Gets the ticket for the specified ID (most of the time it is IP-address).
+	#
 	# @return the ticket or False.
 	def getTicketByID(self, fid):
 		with self.__lock:
